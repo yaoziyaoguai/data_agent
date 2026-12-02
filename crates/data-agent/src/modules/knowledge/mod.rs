@@ -6,7 +6,10 @@ pub use maintenance_impact::find_dependents_in_tx;
 pub use store::check_read_access_in_tx;
 pub use store::live_table_ids_in_tx;
 pub use store::table_objects_in_tx;
-pub use store::{DocumentWindows, read_document_windows_in_tx, source_reference_objects_in_tx};
+pub use store::{
+    DirectoryPageQuery, DisabledDocumentAccess, DocumentWindows, read_document_windows_in_tx,
+    source_reference_objects_in_tx,
+};
 pub use store::{
     apply_proposal_in_tx, archived_body_in_tx, begin_create_in_tx, begin_edit_in_tx,
     begin_reanalysis_in_tx, change_state_in_tx, check_refs_in_tx, claim_index_batch_in_tx,

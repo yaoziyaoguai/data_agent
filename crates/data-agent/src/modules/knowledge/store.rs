@@ -41,7 +41,7 @@ pub use index_jobs::{
 mod catalog_search;
 pub(crate) use catalog_search::push_workspace_dependency_heads;
 pub use catalog_search::{
-    candidate_meta_in_tx, current_enabled_heads_in_tx, directory_page_in_tx,
+    DirectoryPageQuery, candidate_meta_in_tx, current_enabled_heads_in_tx, directory_page_in_tx,
     enabled_tables_by_name_in_tx, identity_candidate_ids_in_tx,
     independent_document_candidate_in_tx, independent_document_heads_in_tx, matching_content_in_tx,
     matching_in_tx, matching_scoped_in_tx, page_in_tx, scoped_enabled_heads_in_tx,
@@ -65,6 +65,31 @@ use sqlx::Row;
 
 const DIRECT_TABLE_ID: &str = "JSON_UNQUOTE(JSON_EXTRACT(\
     JSON_EXTRACT(k.body,'$.entries[*].effective_structure.table.object_id'),'$[0]')) AS table_id";
+
+/// 停用文档的读取范围：由组合层从 M01 解析后传入，不跨模块直连归属表。
+#[derive(Clone, Copy)]
+pub enum DisabledDocumentAccess<'a> {
+    All,
+    Maintained(&'a [String]),
+}
+
+// 仅对 kind='document' 且当前头 state='disabled' 生效；非文档停用对象不受影响。
+pub(super) fn push_disabled_document_access(
+    sql: &mut sqlx::QueryBuilder<sqlx::MySql>,
+    disabled_documents: DisabledDocumentAccess<'_>,
+) {
+    match disabled_documents {
+        DisabledDocumentAccess::All => {}
+        DisabledDocumentAccess::Maintained([]) => {
+            sql.push(" AND NOT (k.kind='document' AND k.state='disabled')");
+        }
+        DisabledDocumentAccess::Maintained(ids) => {
+            sql.push(" AND (NOT (k.kind='document' AND k.state='disabled') OR JSON_CONTAINS(CAST(")
+                .push_bind(json!(ids).to_string())
+                .push(" AS JSON),JSON_QUOTE(k.id)))");
+        }
+    }
+}
 
 // k 是具有 id、kind、source_id、space_id、body 的正式对象行。关联字段使用同一平台表集合。
 pub(super) fn push_table_access(sql: &mut sqlx::QueryBuilder<sqlx::MySql>, ctx: &AccessContext) {

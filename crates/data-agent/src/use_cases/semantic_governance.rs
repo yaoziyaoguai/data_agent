@@ -145,13 +145,17 @@ async fn visible_in_tx(
     lock_authorization: bool,
 ) -> Result<bool> {
     let object = v["object_id"].as_str().ok_or(Error::new("invalid_input"))?;
-    knowledge::read_in_tx(tx, ctx, object, None, true).await?;
+    let current = knowledge::read_in_tx(tx, ctx, object, None, true).await?;
     let maintenance = if lock_authorization {
         access::maintenance_in_tx(tx, ctx, object).await?
     } else {
         access::maintenance_snapshot_in_tx(tx, ctx, object).await?
     };
     let can_review = maintenance["can_edit"] == true;
+    // 纠错含系统复制的 original_value；停用文档仅对有维护权的负责人与超级维护者可见。
+    if current["kind"] == "document" && current["state"] == "disabled" && !can_review {
+        return Err(Error::new("not_available"));
+    }
     if v["submitter_id"] != ctx.user_id && !can_review {
         return Err(Error::new("not_available"));
     }

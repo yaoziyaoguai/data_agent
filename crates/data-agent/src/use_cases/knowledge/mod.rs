@@ -139,30 +139,53 @@ pub async fn list(
     };
     let mut tx = AppTx::begin(pool).await?;
     if let Some(object) = related {
-        knowledge::read_in_tx(&mut tx, ctx, object, None, true).await?;
+        let parent = knowledge::read_in_tx(&mut tx, ctx, object, None, true).await?;
+        if parent["kind"] == "document" && parent["state"] == "disabled" {
+            let maintenance = access::maintenance_snapshot_in_tx(&mut tx, ctx, object).await?;
+            if maintenance["can_edit"] != true {
+                return Err(Error::new("not_available"));
+            }
+        }
     }
-    let (values, next, coverage) = if let Some(directory) = directory {
-        let ids = if matches!(directory, Directory::Maintained) {
+    let (values, next, coverage) = if let Some(ref result) = searched {
+        (result.objects.clone(), None, Some(result.coverage.clone()))
+    } else {
+        let is_admin = access::is_super_maintainer(ctx)?;
+        let maintained = if matches!(directory, Some(Directory::Maintained)) || !is_admin {
             Some(access::maintainable_ids_in_tx(&mut tx, ctx).await?)
         } else {
             None
         };
-        let (values, next) = knowledge::directory_page_in_tx(
-            &mut tx,
-            ctx,
-            after,
-            query,
-            state,
-            ids.as_deref(),
-            matches!(input.directory_view, Some(DirectoryView::Grouped)),
-        )
-        .await?;
-        (values, next, None)
-    } else if let Some(ref result) = searched {
-        (result.objects.clone(), None, Some(result.coverage.clone()))
-    } else {
-        let (values, next) = knowledge::page_in_tx(&mut tx, ctx, after, related).await?;
-        (values, next, None)
+        let disabled_documents = if is_admin {
+            knowledge::DisabledDocumentAccess::All
+        } else {
+            knowledge::DisabledDocumentAccess::Maintained(maintained.as_deref().unwrap_or(&[]))
+        };
+        if let Some(directory) = directory {
+            let filter_maintained = if matches!(directory, Directory::Maintained) {
+                maintained.as_deref()
+            } else {
+                None
+            };
+            let (values, next) = knowledge::directory_page_in_tx(
+                &mut tx,
+                ctx,
+                knowledge::DirectoryPageQuery {
+                    after,
+                    name: query,
+                    state,
+                    maintained_ids: filter_maintained,
+                    grouped: matches!(input.directory_view, Some(DirectoryView::Grouped)),
+                    disabled_documents,
+                },
+            )
+            .await?;
+            (values, next, None)
+        } else {
+            let (values, next) =
+                knowledge::page_in_tx(&mut tx, ctx, after, related, disabled_documents).await?;
+            (values, next, None)
+        }
     };
     let mut values = values;
     for value in &mut values {
@@ -208,7 +231,28 @@ pub async fn read(
     version: Option<u64>,
 ) -> Result<Value> {
     let mut tx = AppTx::begin(pool).await?;
-    let mut v = knowledge::read_in_tx(&mut tx, ctx, object, version, true).await?;
+    // 停用文档按当前头状态与当前 M01 维护权判定，防止借旧启用历史版本绕过。
+    let current = knowledge::read_in_tx(&mut tx, ctx, object, None, true).await?;
+    let maintenance = access::maintenance_snapshot_in_tx(&mut tx, ctx, object).await?;
+    if current["kind"] == "document"
+        && current["state"] == "disabled"
+        && maintenance["can_edit"] != true
+    {
+        return Err(Error::new("not_available"));
+    }
+    let mut v = if let Some(requested) = version {
+        if current["version"]
+            .as_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            == Some(requested)
+        {
+            current
+        } else {
+            knowledge::read_in_tx(&mut tx, ctx, object, Some(requested), true).await?
+        }
+    } else {
+        current
+    };
     if version.is_none() {
         v["prefill_status"] = ingestion::prefill_status_in_tx(&mut tx, ctx, object).await?;
         v["preparation_status"] = preparation_status_in_tx(&mut tx, ctx, &v).await?;
@@ -218,7 +262,7 @@ pub async fn read(
             v["analysis_preference"] = preference;
         }
     }
-    v["maintenance"] = access::maintenance_snapshot_in_tx(&mut tx, ctx, object).await?;
+    v["maintenance"] = maintenance;
     tx.commit().await?;
     Ok(v)
 }

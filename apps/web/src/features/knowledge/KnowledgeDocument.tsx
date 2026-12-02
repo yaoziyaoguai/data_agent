@@ -7,7 +7,7 @@ import { KnowledgePicker } from "../../shared/KnowledgePicker.tsx";
 import { ProposeCorrection } from "./CorrectionComposer.tsx";
 import { useUnsavedChanges } from "../../shared/UnsavedChanges.tsx";
 import { Tabs } from "../../shared/Tabs.tsx";
-import { semanticError, useStableOperation } from "./semantic-commands.ts";
+import { isAccessRevokedError, semanticError, useStableOperation } from "./semantic-commands.ts";
 import { KnowledgeStatus } from "./KnowledgeStatus.tsx";
 import { KnowledgeBusinessDomain } from "./KnowledgeBusinessDomain.tsx";
 import { SemanticMaintainer } from "./SemanticMaintainer.tsx";
@@ -37,35 +37,62 @@ export function DocumentName({ object }: { object: KnowledgeObject }) {
   return <>{object.kind === "document" && object.source_id ? title || "业务文档" : object.name}</>;
 }
 
-export function KnowledgeDocument({ object, catalogRevision, onSaved, onCorrection, onOpen }: {
+export function KnowledgeDocument({ object, catalogRevision, onSaved, onCorrection, onOpen, onUnavailable }: {
   object: KnowledgeObject;
   catalogRevision: number;
   onSaved: (parts: KnowledgeObject[]) => void;
   onCorrection: () => void;
   onOpen?: () => void;
+  onUnavailable?: (objectId: string) => void;
 }) {
   const readGeneration = useRef(0);
   const editGeneration = useRef(0);
+  const onUnavailableRef = useRef(onUnavailable);
+  onUnavailableRef.current = onUnavailable;
   const [document, setDocument] = useState<Document | null>(null);
   const [editing, setEditing] = useState<{document: Document; generation: number} | null>(null);
   const [revision, setRevision] = useState(0);
   const [error, setError] = useState("");
   useEffect(() => {
-    let live = true, pending = false;
+    let live = true, pending = false, queued = false;
+    let controller: AbortController | null = null;
     const refresh = async () => {
-      if (pending) return;
+      if (!live) return;
+      if (pending) { queued = true; return; }
       pending = true;
+      controller = new AbortController();
+      const { signal } = controller;
       const generation = ++readGeneration.current;
-      try { const value = await api("KnowledgeDocument", `/knowledge/${object.id}/document`); if (live && generation === readGeneration.current) { setDocument(value); setError(""); } }
-      catch (e) { if (live && generation === readGeneration.current) setError(semanticError(e)); }
-      finally { pending = false; }
+      try {
+        const value = await api("KnowledgeDocument", `/knowledge/${object.id}/document`, "GET", undefined, undefined, signal);
+        if (live && !signal.aborted && generation === readGeneration.current) { setDocument(value); setError(""); }
+      } catch (e) {
+        if (!live || signal.aborted || generation !== readGeneration.current) return;
+        if (isAccessRevokedError(e)) {
+          // 服务端明确拒绝读取时清空旧正文并关闭编辑态，普通网络/503 仍保留既有正文与草稿。
+          ++editGeneration.current;
+          setEditing(null);
+          setDocument(null);
+          onUnavailableRef.current?.(object.id);
+        }
+        setError(semanticError(e));
+      } finally {
+        pending = false;
+        if (live && queued) { queued = false; void refresh(); }
+      }
     };
     void refresh();
     // A-02：不再按固定间隔轮询；进入页面、目录变更和回到窗口时读取，保存已在本地合并。
     const wake = () => { if (!window.document.hidden) void refresh(); };
     window.addEventListener("focus", wake);
     window.document.addEventListener("visibilitychange", wake);
-    return () => { live = false; window.removeEventListener("focus", wake); window.document.removeEventListener("visibilitychange", wake); };
+    return () => {
+      live = false;
+      ++readGeneration.current;
+      controller?.abort();
+      window.removeEventListener("focus", wake);
+      window.document.removeEventListener("visibilitychange", wake);
+    };
   }, [object.id, object.version, object.maintenance?.version, catalogRevision, revision]);
   if (!document) return <section className="document-reader">{error ? <p role="alert">{error} <button onClick={() => setRevision(v => v + 1)}>重新读取文档</button></p> : <p role="status">正在读取整篇文档…</p>}</section>;
   const grouped = document.parts.length > 1;

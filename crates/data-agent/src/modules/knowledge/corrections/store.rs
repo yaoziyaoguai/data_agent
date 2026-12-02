@@ -60,7 +60,7 @@ pub async fn page_in_tx(
         "SELECT c.body FROM semantic_corrections c JOIN knowledge_objects k ON k.id=c.object_id AND k.space_id=c.space_id WHERE c.space_id=",
     );
     sql.push_bind(&ctx.space_id)
-        .push(" AND c.id>")
+        .push(" AND k.state<>'deleted' AND c.id>")
         .push_bind(after.unwrap_or(""))
         .push(" AND (")
         .push_bind(admin)
@@ -70,6 +70,12 @@ pub async fn page_in_tx(
         .push_bind(sqlx::types::Json(managed))
         .push(" AS JSON),JSON_QUOTE(c.object_id)))");
     super::super::store::push_table_access(&mut sql, ctx);
+    let disabled_documents = if admin {
+        super::super::store::DisabledDocumentAccess::All
+    } else {
+        super::super::store::DisabledDocumentAccess::Maintained(managed)
+    };
+    super::super::store::push_disabled_document_access(&mut sql, disabled_documents);
     let rows = sql
         .push(" ORDER BY c.id LIMIT 51")
         .build()

@@ -7,10 +7,15 @@ use crate::{
 use serde_json::{Value, json};
 use sqlx::MySqlPool;
 
-async fn present(tx: &mut AppTx<'_>, ctx: &AccessContext, mut parts: Vec<Value>) -> Result<Value> {
+async fn present(
+    tx: &mut AppTx<'_>,
+    ctx: &AccessContext,
+    mut parts: Vec<Value>,
+    has_excluded: bool,
+    lock_maintenance: bool,
+) -> Result<Value> {
     let first = parts.first().ok_or(Error::new("not_available"))?;
     let grouped = first["source_id"].is_string();
-    let mut title = first["name"].as_str().unwrap_or("业务文档").to_owned();
     let edited = parts.iter().all(|part| part["document_order"].is_u64());
     let body = if edited {
         parts.sort_by_key(|part| part["document_order"].as_u64());
@@ -36,27 +41,37 @@ async fn present(tx: &mut AppTx<'_>, ctx: &AccessContext, mut parts: Vec<Value>)
             return Err(Error::new("not_available"));
         }
         let original = document["body"].as_str().unwrap_or("");
-        let introduction = original
-            .lines()
-            .take_while(|line| !line.starts_with("## "))
-            .collect::<Vec<_>>()
-            .join("\n");
         parts.sort_by_key(|part| {
             original
                 .find(&format!("## {}", part["name"].as_str().unwrap_or("")))
                 .unwrap_or(usize::MAX)
         });
-        let mut body = introduction.trim_end().to_owned();
+        // 存在被排除同源章节时不拼接原文件导言，避免导言夹带未授权正文。
+        let mut body = if has_excluded {
+            String::new()
+        } else {
+            original
+                .lines()
+                .take_while(|line| !line.starts_with("## "))
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim_end()
+                .to_owned()
+        };
         for part in &parts {
-            body.push_str(&format!(
-                "\n\n## {}\n\n{}",
+            let section = format!(
+                "## {}\n\n{}",
                 part["name"].as_str().unwrap_or(""),
                 part["entries"]
                     .as_array()
                     .and_then(|entries| entries.iter().find(|e| e["entry_id"] == "body"))
                     .and_then(|entry| entry["effective_value"].as_str())
                     .unwrap_or("")
-            ));
+            );
+            if !has_excluded || !body.is_empty() {
+                body.push_str("\n\n");
+            }
+            body.push_str(&section);
         }
         body
     } else {
@@ -67,6 +82,11 @@ async fn present(tx: &mut AppTx<'_>, ctx: &AccessContext, mut parts: Vec<Value>)
             .unwrap_or("")
             .to_owned()
     };
+    let mut title = parts
+        .first()
+        .and_then(|part| part["name"].as_str())
+        .unwrap_or("业务文档")
+        .to_owned();
     if grouped
         && let Some(heading) = body
             .lines()
@@ -76,9 +96,11 @@ async fn present(tx: &mut AppTx<'_>, ctx: &AccessContext, mut parts: Vec<Value>)
     {
         title = heading.trim().to_owned();
     }
-    let mut can_edit = true;
+    let mut can_edit = !has_excluded;
     for part in &mut parts {
-        super::semantic_governance::decorate_in_tx(tx, ctx, part).await?;
+        if lock_maintenance {
+            super::semantic_governance::decorate_in_tx(tx, ctx, part).await?;
+        }
         can_edit &= part["maintenance"]["can_edit"] == true;
     }
     let result = json!({"title":title,"body":body,"parts":parts,"can_edit":can_edit});
@@ -88,8 +110,24 @@ async fn present(tx: &mut AppTx<'_>, ctx: &AccessContext, mut parts: Vec<Value>)
 
 pub async fn read(pool: &MySqlPool, ctx: &AccessContext, object: &str) -> Result<Value> {
     let mut tx = AppTx::begin(pool).await?;
-    let parts = knowledge::document_parts_in_tx(&mut tx, ctx, object).await?;
-    let result = present(&mut tx, ctx, parts).await?;
+    // 沿用原完整集读取保持既有平台表权限语义；再按 M01 当前对象快照过滤停用文档章节。
+    let all_parts = knowledge::document_parts_in_tx(&mut tx, ctx, object).await?;
+    let mut parts = Vec::with_capacity(all_parts.len());
+    let mut has_excluded = false;
+    for mut part in all_parts {
+        let id = part["id"].as_str().ok_or(Error::new("invalid_input"))?;
+        let maintenance = access::maintenance_snapshot_in_tx(&mut tx, ctx, id).await?;
+        if part["state"] == "disabled" && maintenance["can_edit"] != true {
+            if id == object {
+                return Err(Error::new("not_available"));
+            }
+            has_excluded = true;
+            continue;
+        }
+        part["maintenance"] = maintenance;
+        parts.push(part);
+    }
+    let result = present(&mut tx, ctx, parts, has_excluded, false).await?;
     tx.commit().await?;
     Ok(result)
 }
@@ -124,7 +162,7 @@ pub async fn edit(
         access::authorize_semantic_in_tx(&mut tx, ctx, id).await?;
     }
     // 原有章节身份只用于内部引用。前台读写完整 Markdown，存储排序由服务端确定。
-    let current = present(&mut tx, ctx, parts).await?;
+    let current = present(&mut tx, ctx, parts, false, true).await?;
     let order = current["parts"]
         .as_array()
         .ok_or(Error::new("invalid_input"))?
@@ -145,7 +183,7 @@ pub async fn edit(
             register_document_preparation_in_tx(&mut tx, part).await?;
         }
     }
-    let result = present(&mut tx, ctx, saved).await?;
+    let result = present(&mut tx, ctx, saved, false, true).await?;
     tx.commit().await?;
     Ok(result)
 }

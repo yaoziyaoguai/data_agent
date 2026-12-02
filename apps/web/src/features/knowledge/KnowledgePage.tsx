@@ -10,7 +10,8 @@ import { SemanticCorrections } from "./SemanticCorrections.tsx";
 import { KnowledgeCreator } from "./KnowledgeCreator.tsx";
 import { KnowledgeLineageView } from "./KnowledgeLineageView.tsx";
 import { KnowledgeDocument, documentRepresentatives } from "./KnowledgeDocument.tsx";
-import { useStableOperation } from "./semantic-commands.ts";
+import { currentObject, mergeKnowledgeObjects } from "./knowledge-cache.ts";
+import { isAccessRevokedError, semanticError, useStableOperation } from "./semantic-commands.ts";
 import { KnowledgeDirectory } from "./KnowledgeDirectory.tsx";
 import { SemanticMaintainer } from "./SemanticMaintainer.tsx";
 import { KnowledgeOrigin } from "./KnowledgeOrigin.tsx";
@@ -25,28 +26,6 @@ import { Tabs } from "../../shared/Tabs.tsx";
 import type { WorkspaceLocation } from "../../shared/workspace-location.ts";
 import { knowledgeKindLabels } from "../../shared/knowledge-labels.ts";
 import { EntryEditor, type StagedEntry } from "./EntryEditor.tsx";
-function currentObject(previous: KnowledgeObject | undefined, incoming: KnowledgeObject): KnowledgeObject {
-  if (!previous) return incoming;
-  const oldPreference=previous.analysis_preference;
-  const newPreference=incoming.analysis_preference;
-  const preference=oldPreference && (!newPreference || BigInt(oldPreference.version)>BigInt(newPreference.version))?oldPreference:newPreference;
-  const oldMaintenance = previous.maintenance;
-  const newMaintenance = incoming.maintenance;
-  const maintenance = oldMaintenance && (!newMaintenance || (oldMaintenance.authority_id === newMaintenance.authority_id && BigInt(oldMaintenance.version) > BigInt(newMaintenance.version))) ? oldMaintenance : newMaintenance;
-  // 内容、负责人和分析偏好分别更新，旧目录不能覆盖已收到的新权限。
-  const current = {
-    ...(BigInt(previous.version) > BigInt(incoming.version) ? previous : incoming),
-    ...(preference ? { analysis_preference: preference } : {}),
-    ...(maintenance ? { maintenance } : {}),
-  };
-  const oldStatus = previous.prefill_status;
-  const newStatus = incoming.prefill_status;
-  const rank = (state: string) => state === "queued" ? 0 : state === "issued" ? 1 : 2;
-  if (previous.version === incoming.version && oldStatus && newStatus && oldStatus.attempt_id === newStatus.attempt_id && rank(oldStatus.state) > rank(newStatus.state)) {
-    return { ...current, prefill_status: oldStatus };
-  }
-  return current;
-}
 function LineageAndEtl({object, onOpen, onSaved, onCorrection, onSource, availableObjects, stagedEdits, onStage}: {
   object: KnowledgeObject;
   onOpen: (id: string) => void;
@@ -170,6 +149,14 @@ export function KnowledgePage({
     setDirectoryRevision(value => value + 1);
     refresh();
   });
+  const cacheEpochRef = useRef(0);
+  const evictUnavailable = useCallback((id: string) => {
+    cacheEpochRef.current += 1;
+    setObjects(old => old.filter(o => o.id !== id));
+    setMatches(old => old.filter(o => o.id !== id));
+    setRelatedPage(old => old.ids.includes(id) ? { ...old, ids: old.ids.filter(item => item !== id) } : old);
+    setCurrent(previous => previous === id ? "" : previous);
+  }, []);
   useEffect(() => {
     let live = true;
     let inFlight = false;
@@ -178,13 +165,17 @@ export function KnowledgePage({
     const controller = new AbortController();
     const { signal } = controller;
     let relatedChanged = false;
+    let readCurrent = false;
     const run = async () => {
       if (!live) return;
       if (inFlight) { pending = true; return; }
       inFlight = true;
+      const epoch = cacheEpochRef.current;
       const readRelated = relatedChanged;
       const dropRemoved = replaceAllRef.current;
+      const checkCurrent = dropRemoved || readCurrent;
       relatedChanged = false;
+      readCurrent = false;
       const requestedCurrent = activeObject.current;
       try {
         // 子请求失败也须等同批读取结束，避免提前释放在途状态。
@@ -192,20 +183,24 @@ export function KnowledgePage({
           api("KnowledgeList", "/knowledge?directory=all&directory_view=grouped", "GET", undefined, undefined, signal),
           api("ProposalList", "/knowledge-proposals", "GET", undefined, undefined, signal),
           api("SemanticAccess", "/semantic-access", "GET", undefined, undefined, signal),
-          ...(dropRemoved && requestedCurrent
-            ? [api("KnowledgeObject", "/knowledge/" + requestedCurrent, "GET", undefined, undefined, signal)]
-            : []),
+          ...(checkCurrent && requestedCurrent ? [api("KnowledgeObject", "/knowledge/" + requestedCurrent, "GET", undefined, undefined, signal)] : []),
         ]);
         if (!live) return;
+        if (cacheEpochRef.current !== epoch) {
+          relatedChanged ||= readRelated; readCurrent ||= checkCurrent;
+          if (dropRemoved) replaceAllRef.current = true;
+          pending = true; return;
+        }
         if (knowledge.status === "rejected") throw knowledge.reason;
         if (proposals.status === "rejected") throw proposals.reason;
         if (access.status === "rejected") throw access.reason;
+        const currentRevoked = currentDetail?.status === "rejected" && isAccessRevokedError(currentDetail.reason);
+        const currentNetworkFailed = currentDetail?.status === "rejected" && !currentRevoked;
         if (dropRemoved) replaceAllRef.current = false;
         const page = knowledge.value;
         const fallbackTableId = page.objects.find(object => object.kind === "table")?.id || "";
-        const stillVisible =
-          page.objects.some(object => object.id === requestedCurrent) ||
-          (currentDetail?.status === "fulfilled" && currentDetail.value.id === requestedCurrent);
+        const nextFallback = directorySelection.current.scope === "tables" && !directorySelection.current.query.trim() ? fallbackTableId : "";
+        const stillVisible = !currentRevoked && (page.objects.some(object => object.id === requestedCurrent) || (currentDetail?.status === "fulfilled" && currentDetail.value.id === requestedCurrent) || currentNetworkFailed);
         if (!initialized || dropRemoved) {
           initialized = true;
           setNextAfter(page.next_after_id);
@@ -215,26 +210,27 @@ export function KnowledgePage({
           const oldById = new Map(old.map(object => [object.id, object]));
           const byId = dropRemoved ? new Map<string, KnowledgeObject>() : new Map(oldById);
           for (const value of page.objects) byId.set(value.id, currentObject(oldById.get(value.id), value));
-          if (dropRemoved && currentDetail?.status === "fulfilled") {
-            byId.set(currentDetail.value.id, currentObject(oldById.get(currentDetail.value.id), currentDetail.value));
-          }
+          if (currentDetail?.status === "fulfilled") byId.set(currentDetail.value.id, currentObject(oldById.get(currentDetail.value.id), currentDetail.value));
+          else if (currentRevoked && requestedCurrent) byId.delete(requestedCurrent);
+          else if (dropRemoved && currentNetworkFailed && requestedCurrent && oldById.has(requestedCurrent)) byId.set(requestedCurrent, oldById.get(requestedCurrent)!);
           return [...byId.values()];
         });
-        if (dropRemoved && requestedCurrent && !stillVisible) {
-          setCurrent(previous => previous === requestedCurrent ? fallbackTableId : previous);
+        if (requestedCurrent && (currentRevoked || (dropRemoved && !stillVisible))) {
+          if (currentRevoked) {
+            setMatches(old => old.filter(object => object.id !== requestedCurrent));
+            setRelatedPage(old => old.ids.includes(requestedCurrent) ? { ...old, ids: old.ids.filter(item => item !== requestedCurrent) } : old);
+          }
+          setCurrent(previous => previous === requestedCurrent ? nextFallback : previous);
         }
+        if (currentNetworkFailed) setError(currentDetail.reason instanceof Error ? currentDetail.reason.message : "详情读取失败");
         setProposals(proposals.value.proposals);
         setCanAdmin(access.value.can_admin);
         setCanCreate(access.value.can_create);
         setRole(old => {
-          if (old !== null && old !== access.value.highest_role) {
-            window.dispatchEvent(new Event("workspace-role-refresh"));
-          }
+          if (old !== null && old !== access.value.highest_role) window.dispatchEvent(new Event("workspace-role-refresh"));
           return access.value.highest_role;
         });
-        const relatedTarget = dropRemoved && activeObject.current === requestedCurrent && !stillVisible
-          ? fallbackTableId
-          : activeObject.current;
+        const relatedTarget = (currentRevoked || (dropRemoved && !stillVisible)) && activeObject.current === requestedCurrent ? nextFallback : activeObject.current;
         if ((readRelated || dropRemoved) && relatedTarget) await loadRelated(relatedTarget, null, true);
       } catch (e) {
         if (live) setError(e instanceof Error ? e.message : "目录读取失败");
@@ -246,33 +242,41 @@ export function KnowledgePage({
     refreshRequest.current = () => { void run(); };
     const stream = new EventSource("/api/workspace/events");
     const refreshAuthority = () => {
+      cacheEpochRef.current += 1;
       replaceAllRef.current = true;
-      setMatches([]);
-      setSource(null);
+      setMatches([]); setSource(null);
       setAuthorityRevision(revision => revision + 1);
       setDirectoryRevision(revision => revision + 1);
+      setCatalogRevision(revision => revision + 1);
       setCorrectionsRevision(revision => revision + 1);
     };
     let connected = false;
-    stream.onopen = () => {
-      if (connected) refreshAuthority();
-      connected = true;
-    };
+    stream.onopen = () => { if (connected) refreshAuthority(); connected = true; };
     stream.addEventListener("catalog_changed", () => {
-      relatedChanged = true;
+      readCurrent = true; relatedChanged = true;
       setDirectoryRevision(revision => revision + 1);
       setCatalogRevision(revision => revision + 1);
+      setCorrectionsRevision(revision => revision + 1);
       void run();
     });
     stream.addEventListener("corrections_changed", () => setCorrectionsRevision(revision => revision + 1));
     stream.addEventListener("authority_changed", refreshAuthority);
     stream.addEventListener("lagged", refreshAuthority);
     stream.addEventListener("stream_closed", () => stream.close());
+    const wake = () => {
+      if (document.hidden) return;
+      readCurrent = true; relatedChanged = true;
+      if (directorySelection.current.scope !== "tables") setDirectoryRevision(revision => revision + 1);
+      else if (directorySelection.current.query.trim()) setCatalogRevision(revision => revision + 1);
+      void run();
+    };
+    window.addEventListener("focus", wake);
+    document.addEventListener("visibilitychange", wake);
     void run();
     return () => {
-      live = false;
-      controller.abort();
-      stream.close();
+      live = false; controller.abort(); stream.close();
+      window.removeEventListener("focus", wake);
+      document.removeEventListener("visibilitychange", wake);
     };
   }, [user, authorityRevision]);
   useEffect(() => {
@@ -286,34 +290,41 @@ export function KnowledgePage({
     const generation = ++searchGeneration.current;
     if (directoryScope !== "tables") return;
     if (!query.trim()) { setMatches([]); setSearchLimited(false); setVectorUnavailable(false); return; }
+    const epoch = cacheEpochRef.current;
     const timer = window.setTimeout(() => {
       void api("KnowledgeList", "/knowledge?q=" + encodeURIComponent(query)).then(page => {
-        if (generation !== searchGeneration.current) return;
+        if (generation !== searchGeneration.current || cacheEpochRef.current !== epoch) return;
         setMatches(page.objects);
         setCurrent(previous => page.objects.some(object => object.id === previous) ? previous : page.objects[0]?.id ?? "");
         setSearchLimited(page.search_coverage?.state !== "complete");
         setVectorUnavailable(page.search_coverage?.vector_state === "unavailable");
-        setObjects(old => { const byId = new Map(old.map(o => [o.id,o])); for (const v of page.objects) byId.set(v.id,currentObject(byId.get(v.id),v)); return [...byId.values()]; });
+        setObjects(old => mergeKnowledgeObjects(old, page.objects));
       }).catch(e => { if(generation === searchGeneration.current) setError(e.message); });
     }, 150);
     return () => { window.clearTimeout(timer); ++searchGeneration.current; };
-  }, [query, directoryScope, authorityRevision]);
+  }, [query, directoryScope, authorityRevision, catalogRevision]);
   useEffect(() => {
     if (!current) return;
     let live=true;
-    void api("KnowledgeObject","/knowledge/"+current).then(v => { if(live) setObjects(old => [...old.filter(o => o.id!==v.id),currentObject(old.find(o => o.id===v.id),v)]); }).catch(e => { if(live) setError(e.message); });
+    const epoch = cacheEpochRef.current;
+    void api("KnowledgeObject","/knowledge/"+current)
+      .then(v => { if(live && cacheEpochRef.current === epoch) setObjects(old => mergeKnowledgeObjects(old, [v])); })
+      .catch(e => { if(!live) return; if (isAccessRevokedError(e)) { evictUnavailable(current); setError(semanticError(e)); } else setError(e.message); });
     return () => {live=false;};
-  }, [current, authorityRevision]);
+  }, [current, authorityRevision, evictUnavailable]);
   const loadRelated = async (parent: string, after: string | null = null, keepLoaded = false) => {
     const generation = ++relatedGeneration.current;
+    const epoch = cacheEpochRef.current;
     if (!keepLoaded) setRelatedPage(old => ({parent, ids: after && old.parent === parent ? old.ids : [], next: after, loading: true, failed: false}));
     try {
       const page = await api("KnowledgeList", "/knowledge?related_id=" + encodeURIComponent(parent) + (after ? "&after_id=" + encodeURIComponent(after) : ""));
-      if (generation !== relatedGeneration.current) return;
-      setObjects(old => { const byId = new Map(old.map(o => [o.id,o])); for (const v of page.objects) byId.set(v.id,currentObject(byId.get(v.id),v)); return [...byId.values()]; });
-      setRelatedPage(old => ({parent, ids: [...new Set([...old.ids, ...page.objects.map(o => o.id)])], next: page.next_after_id, loading: false, failed: false}));
+      if (generation !== relatedGeneration.current || cacheEpochRef.current !== epoch) return;
+      setObjects(old => mergeKnowledgeObjects(old, page.objects));
+      // 从首页重读关联内容时替换集合，避免已停用或移除的关联文档残留在旧列表。
+      setRelatedPage(old => ({parent, ids: after && old.parent === parent ? [...new Set([...old.ids, ...page.objects.map(o => o.id)])] : page.objects.map(o => o.id), next: page.next_after_id, loading: false, failed: false}));
     } catch(e) {
       if (generation !== relatedGeneration.current) return;
+      if (isAccessRevokedError(e)) { setRelatedPage({parent, ids: [], next: null, loading: false, failed: false}); evictUnavailable(parent); setError(semanticError(e)); return; }
       setRelatedPage(old => ({...old, loading: false, failed: true}));
       setError(e instanceof Error ? e.message : "关联内容读取失败");
     }
@@ -326,7 +337,8 @@ export function KnowledgePage({
   const loadMore = async () => {
     if(!nextAfter || loadingMore) return;
     setLoadingMore(true);
-    try { const page=await api("KnowledgeList","/knowledge?directory=all&directory_view=grouped&after_id="+encodeURIComponent(nextAfter)); setNextAfter(page.next_after_id); setObjects(old => { const byId = new Map(old.map(o => [o.id,o])); for (const v of page.objects) byId.set(v.id,currentObject(byId.get(v.id),v)); return [...byId.values()]; }); }
+    const epoch = cacheEpochRef.current;
+    try { const page=await api("KnowledgeList","/knowledge?directory=all&directory_view=grouped&after_id="+encodeURIComponent(nextAfter)); if (cacheEpochRef.current !== epoch) return; setNextAfter(page.next_after_id); setObjects(old => mergeKnowledgeObjects(old, page.objects)); }
     catch(e){setError(String(e));} finally{setLoadingMore(false);}
   };
   const selected = objects.find((o) => o.id === current);
@@ -372,7 +384,7 @@ export function KnowledgePage({
     move(v.id);
   }, [move]);
   const showDirectoryPage = useCallback((values: KnowledgeObject[], append: boolean) => {
-    setObjects(old => { const byId = new Map(old.map(o => [o.id, o])); for (const value of values) byId.set(value.id, currentObject(byId.get(value.id), value)); return [...byId.values()]; });
+    setObjects(old => mergeKnowledgeObjects(old, values));
     if (!append && !values.some(value => value.id === current)) {
       const next = values[0]?.id ?? "";
       if (onLocation) { if (onLocation({object: next, tab: "概览"}, true)) { setCurrent(next); setTab("概览"); } }
@@ -626,7 +638,7 @@ export function KnowledgePage({
                     {!relatedPage.loading && !relatedPage.failed && visibleGroups.length === 0 && <p className="quiet">{tab === "血缘与加工" ? "暂无其他关联对象。" : (entryFilter !== "all" || normalizedFieldQuery) && tab === "字段语义" ? "当前筛选下没有匹配的字段。" : "当前已读取的内容中没有此类关联。"}</p>}
                     {(relatedPage.next || relatedPage.failed) && <button disabled={relatedPage.loading} onClick={() => void loadRelated(current, relatedPage.next)}>{relatedPage.failed ? "重试关联内容" : "加载更多关联内容"}</button>}
                   </>}
-                  {documentRepresentatives(visibleGroups).map((o) => o.kind === "document" ? <KnowledgeDocument key={o.source_id ?? o.id} object={o} catalogRevision={catalogRevision} onOpen={o.id !== current ? () => selectObject(o) : undefined} onSaved={parts => { refresh(); setDirectoryRevision(value => value + 1); setObjects(old => { const byId = new Map(old.map(o => [o.id, o])); for (const part of parts) byId.set(part.id, currentObject(byId.get(part.id), part)); return [...byId.values()]; }); }} onCorrection={() => void refresh()}/> : (
+                  {documentRepresentatives(visibleGroups).map((o) => o.kind === "document" ? <KnowledgeDocument key={o.source_id ?? o.id} object={o} catalogRevision={catalogRevision} onOpen={o.id !== current ? () => selectObject(o) : undefined} onUnavailable={evictUnavailable} onSaved={parts => { refresh(); setDirectoryRevision(value => value + 1); setObjects(old => mergeKnowledgeObjects(old, parts)); }} onCorrection={() => void refresh()}/> : (
                     <article key={o.id} className={"semantic-object" + (o.kind === "field" ? " field-object" : "")}>
                       {o.id !== current && o.kind !== "field" && (
                         <h3>

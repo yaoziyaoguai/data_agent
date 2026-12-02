@@ -564,9 +564,11 @@ verify-semantic-governance:
 	node tests/mvp/check-semantic-role-boundaries.mjs --case sync
 	node tests/mvp/check-semantic-role-boundaries.mjs --case members
 	node tests/mvp/check-semantic-role-boundaries.mjs --case directory
+	node tests/mvp/check-disabled-document-access.mjs
 	node tests/mvp/check-semantic-governance-browser.mjs
 	node tests/mvp/check-creator-ownership-browser.mjs
 	node tests/mvp/check-semantic-role-boundaries-browser.mjs
+	node tests/mvp/check-disabled-document-visibility-browser.mjs
 
 .PHONY: verify-cockpit
 verify-cockpit:

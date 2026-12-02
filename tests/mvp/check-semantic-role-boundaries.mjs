@@ -185,7 +185,13 @@ try {
     assert.equal((await ok(endpoint, undefined, "carol")).objects.length, 0);
     const retrieved = await ok("/knowledge?q=" + encodeURIComponent(prefix), undefined, "bob");
     assert.ok(retrieved.objects.every(o => o.state === "enabled" && !docs.some(disabled => disabled.id === o.id)));
-    assert.equal((await ok("/knowledge?directory=all&state=disabled&q=" + encodeURIComponent(prefix), undefined, "carol")).objects.length, 2);
+    // 用户决定：停用文档仅对当前文档负责人与超级维护者可见，普通成员目录只保留原停用指标。
+    const carolDisabled = await ok("/knowledge?directory=all&state=disabled&q=" + encodeURIComponent(prefix), undefined, "carol");
+    assert.deepEqual(carolDisabled.objects.map(o => o.id), [docs[1].id]);
+    assert.equal((await h.request("/knowledge/" + docs[0].id, undefined, "carol")).status, 404);
+    assert.equal((await ok("/knowledge/" + docs[1].id, undefined, "carol")).id, docs[1].id);
+    const aliceDisabled = await ok("/knowledge?directory=all&state=disabled&q=" + encodeURIComponent(prefix));
+    assert.deepEqual(aliceDisabled.objects.map(o => o.id).sort(), docs.map(o => o.id).sort());
     for (const o of docs) {
       const input = { ...command(), expected_version: o.version };
       assert.equal((await h.request("/knowledge/" + o.id + "/enable", input, "carol")).status, 403);

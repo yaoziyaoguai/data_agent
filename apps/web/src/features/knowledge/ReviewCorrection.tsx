@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { KnowledgeReference } from "../../shared/KnowledgeReference.tsx";
 import { api } from "../../shared/api.ts";
 import { useUnsavedChanges } from "../../shared/UnsavedChanges.tsx";
@@ -6,6 +6,7 @@ import { Modal } from "../../shared/Modal.tsx";
 import { CorrectionDiff } from "./CorrectionDiff.tsx";
 import { KnowledgeMaintenanceImpact } from "./KnowledgeMaintenanceImpact.tsx";
 import {
+  isAccessRevokedError,
   semanticError as message,
   useStableOperation,
 } from "./semantic-commands.ts";
@@ -16,12 +17,16 @@ import type {
 export function ReviewCorrection({
   correction,
   action,
+  revision = 0,
   onClose,
+  onUnavailable,
   onSaved,
 }: {
   correction: SemanticCorrection;
   action: "accepted" | "rejected" | "apply";
+  revision?: number;
   onClose: () => void;
+  onUnavailable?: (error: unknown) => void;
   onSaved: () => void;
 }) {
   const operationId = useStableOperation();
@@ -31,11 +36,48 @@ export function ReviewCorrection({
     [error, setError] = useState("");
   const confirmClose = useUnsavedChanges(text !== (action === "apply" ? correction.value : ""), onClose);
   const [current, setCurrent] = useState<KnowledgeObject | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const onUnavailableRef = useRef(onUnavailable);
+  onUnavailableRef.current = onUnavailable;
   useEffect(() => {
-    void api("KnowledgeObject", "/knowledge/" + correction.object_id)
-      .then(setCurrent)
-      .catch((e) => setError(message(e)));
-  }, [correction.object_id]);
+    let live = true, pending = false, queued = false;
+    let controller: AbortController | null = null;
+    const refresh = async () => {
+      if (!live) return;
+      if (pending) { queued = true; return; }
+      pending = true;
+      controller = new AbortController();
+      const { signal } = controller;
+      try {
+        const value = await api("KnowledgeObject", "/knowledge/" + correction.object_id, "GET", undefined, undefined, signal);
+        if (live && !signal.aborted) { setCurrent(value); setError(""); }
+      } catch (e) {
+        if (!live || signal.aborted) return;
+        if (isAccessRevokedError(e)) {
+          // 服务端明确拒绝读取对象原文时清空旧内容并关闭审核弹窗，临时网络/503 仍保留现场与草稿。
+          setCurrent(null);
+          if (onUnavailableRef.current) onUnavailableRef.current(e);
+          else onCloseRef.current();
+          return;
+        }
+        setError(message(e));
+      } finally {
+        pending = false;
+        if (live && queued) { queued = false; void refresh(); }
+      }
+    };
+    void refresh();
+    const wake = () => { if (!document.hidden) void refresh(); };
+    window.addEventListener("focus", wake);
+    document.addEventListener("visibilitychange", wake);
+    return () => {
+      live = false;
+      controller?.abort();
+      window.removeEventListener("focus", wake);
+      document.removeEventListener("visibilitychange", wake);
+    };
+  }, [correction.object_id, revision]);
   const save = async () => {
     setBusy(true);
     setError("");

@@ -54,9 +54,14 @@ export function SemanticCorrections({
   useEffect(() => {
     let live = true;
     let pending = false;
+    let queued = false;
+    let controller: AbortController | null = null;
     const refresh = async () => {
-      if (pending) return;
+      if (!live) return;
+      if (pending) { queued = true; return; }
       pending = true;
+      controller = new AbortController();
+      const { signal } = controller;
       try {
         const values: SemanticCorrection[] = [];
         let cursor: string | null = null;
@@ -65,20 +70,30 @@ export function SemanticCorrections({
             "SemanticCorrectionList",
             "/semantic-corrections" +
               (cursor ? "?after_id=" + encodeURIComponent(cursor) : ""),
+            "GET",
+            undefined,
+            undefined,
+            signal,
           );
           values.push(...page.corrections);
           cursor = page.next_after_id;
           if (!cursor) break;
         }
-        if (live) {
+        if (live && !signal.aborted) {
           setItems(values);
           setNext(cursor);
           setError("");
+          setReview((open) => {
+            if (!open) return open;
+            const latest = values.find((item) => item.id === open.correction.id);
+            return latest ? (latest.can_review ? open : null) : (cursor === null ? null : open);
+          });
         }
       } catch (e) {
-        if (live) setError(message(e));
+        if (live && !signal.aborted) setError(message(e));
       } finally {
         pending = false;
+        if (live && queued) { queued = false; void refresh(); }
       }
     };
     void refresh();
@@ -88,6 +103,7 @@ export function SemanticCorrections({
     document.addEventListener("visibilitychange", wake);
     return () => {
       live = false;
+      controller?.abort();
       window.removeEventListener("focus", wake);
       document.removeEventListener("visibilitychange", wake);
     };
@@ -253,7 +269,12 @@ export function SemanticCorrections({
       {review && (
         <ReviewCorrection
           {...review}
+          revision={revision}
           onClose={() => setReview(null)}
+          onUnavailable={(e) => {
+            setReview(null);
+            setError(message(e));
+          }}
           onSaved={saved}
         />
       )}

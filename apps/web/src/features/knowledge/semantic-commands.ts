@@ -1,4 +1,11 @@
 import { useRef } from "react";
+import { ApiError } from "../../shared/api.ts";
+
+// 仅按服务端显式拒绝码识别失效访问，避免把普通网络或服务临时故障当成撤权。
+export function isAccessRevokedError(error: unknown): boolean {
+  return error instanceof ApiError && (error.code === "not_available" || error.code === "forbidden");
+}
+
 export function semanticError(error: unknown) {
   const code = error instanceof Error ? error.message : String(error);
   return (

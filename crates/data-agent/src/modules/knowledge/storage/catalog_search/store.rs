@@ -1,26 +1,32 @@
 use super::*;
 
+/// 管理目录分页过滤条件；由组合层解析 M01 权限范围后传入，SQL 先过滤再 LIMIT。
+pub struct DirectoryPageQuery<'a> {
+    pub after: Option<&'a str>,
+    pub name: Option<&'a str>,
+    pub state: Option<&'a str>,
+    pub maintained_ids: Option<&'a [String]>,
+    pub grouped: bool,
+    pub disabled_documents: DisabledDocumentAccess<'a>,
+}
+
 pub async fn directory_page_in_tx(
     tx: &mut AppTx<'_>,
     ctx: &AccessContext,
-    after: Option<&str>,
-    name: Option<&str>,
-    state: Option<&str>,
-    maintained_ids: Option<&[String]>,
-    grouped: bool,
+    query: DirectoryPageQuery<'_>,
 ) -> Result<(Vec<Value>, Option<String>)> {
-    let ids = maintained_ids.map(|ids| json!(ids).to_string());
+    let ids = query.maintained_ids.map(|ids| json!(ids).to_string());
     let mut sql = sqlx::QueryBuilder::<sqlx::MySql>::new(
         "SELECT k.body FROM knowledge_objects k FORCE INDEX(PRIMARY) WHERE k.space_id=",
     );
     sql.push_bind(&ctx.space_id).push(" AND k.state<>'deleted'");
-    if let Some(state) = state {
+    if let Some(state) = query.state {
         sql.push(" AND k.state=").push_bind(state);
     }
-    if let Some(after) = after {
+    if let Some(after) = query.after {
         sql.push(" AND k.id>").push_bind(after);
     }
-    if let Some(name) = name {
+    if let Some(name) = query.name {
         sql.push(" AND INSTR(LOWER(k.name),LOWER(")
             .push_bind(name)
             .push("))>0");
@@ -30,10 +36,11 @@ pub async fn directory_page_in_tx(
             .push_bind(ids)
             .push(" AS JSON),JSON_QUOTE(k.id))");
     }
-    if grouped {
+    if query.grouped {
         sql.push(" AND k.kind NOT IN ('field','relationship')");
     }
     push_table_access(&mut sql, ctx);
+    push_disabled_document_access(&mut sql, query.disabled_documents);
     let rows = sql
         .push(" ORDER BY k.id LIMIT 101")
         .build()
@@ -53,6 +60,7 @@ pub async fn page_in_tx(
     ctx: &AccessContext,
     after: Option<&str>,
     related: Option<&str>,
+    disabled_documents: DisabledDocumentAccess<'_>,
 ) -> Result<(Vec<Value>, Option<String>)> {
     let mut sql = sqlx::QueryBuilder::<sqlx::MySql>::new(
         "SELECT k.body FROM knowledge_objects k FORCE INDEX(PRIMARY) WHERE k.space_id=",
@@ -67,6 +75,7 @@ pub async fn page_in_tx(
             .push("))");
     }
     push_table_access(&mut sql, ctx);
+    push_disabled_document_access(&mut sql, disabled_documents);
     let rows = sql
         .push(" ORDER BY k.id LIMIT 101")
         .build()
