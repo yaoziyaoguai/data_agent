@@ -1296,6 +1296,27 @@
 }
 ---
 
+## 本体引入前的版本收尾与免费核验闭环（2026-12-03 至 12-04）
+
+在主工作树 `codex/trial-readiness-closeout` 分支（基线 `a662002`，含下节上一轮已独审通过的停用文档权限修复）按合议稿（`.local/checks/pre-ontology-closeout-20261203-w79nnrci/agreed-plan.md`）完成本体引入前的免费核验与防御性修复。全过程严格单活动执行窗口、零付费模型或 embedding 请求、不邀请同事试用，本体建模留到下一版本。
+
+1. **正式启动器 75 秒冷启动门限复测（`data-exec-1`）：** 针对先前 `f4a6b08` 在高负载下两次 75 秒超时及交接前中断的空库采集，保持未修改的 `scripts/development.py --model mock --retrieval lexical --memory builtin --prefill disabled`，在三个独立全新空库上串行实测全部通过原 75 秒 API 就绪门限，无需修改产品启动代码：
+   - `cold-check-1`（`--check`，端口偏移 `21000`）：Platform `1.32s`、API **`23.84s`**、Bridge `12.78s`、Web `1.42s`、总计 `40.16s`，81 个迁移（`1.990s`）、61 张表、547 个 `knowledge_objects`，退出码 `0`。
+   - `cold-serve-2`（常驻服务，端口偏移 `22000`）：Platform `1.20s`、API **`22.51s`**、Bridge `4.21s`、Web `0.32s`、总计 `30.74s`，同实例通过未登录 `401`、`alice` 超级维护者、`bob` 普通成员及 Vite 代理/开发页 22/22 项断言，`SIGTERM` 正常退出（退出码 `0`）。
+   - `cold-check-3`（`--check`，端口偏移 `23000`）：Platform `1.27s`、API **`22.97s`**、Bridge `4.19s`、Web `0.44s`、总计 `29.84s`，退出码 `0`。
+   - 原始收据与产物指纹见 `.local/checks/pre-ontology-closeout-20261203-w79nnrci/startup/summary.json` 及 `baseline-artifacts.json`。
+2. **知识维护 HTTP 投影、关系取证版本与撤权回执核验（`data-exec-2`）：**
+   - **维护 HTTP 省略内部可选 `semantic_relations`：** 在 [use_cases/knowledge/mod.rs](../crates/data-agent/src/use_cases/knowledge/mod.rs)、[maintenance.rs](../crates/data-agent/src/use_cases/knowledge/maintenance.rs) 与 [knowledge_documents.rs](../crates/data-agent/src/use_cases/knowledge_documents.rs) 通过 `omit_internal_http_fields` 统一从列表、详情、整篇文档、写回执及幂等重放（含 `Reanalyze` 与 `edit_batch` 重放）移除内部可选字段 `semantic_relations`，存储层与窄读契约保持不变。
+   - **关系取证版本同源保护：** 移除 [preparation/mod.rs](../crates/data-agent/src/modules/knowledge/preparation/mod.rs) `project_object` 用对象当前头版本覆盖 `relation["subject"]["version"]` 的逻辑；在 [preparation/store.rs](../crates/data-agent/src/modules/knowledge/preparation/store.rs) `persist_in_tx` 直接绑定 `epoch(relation["subject"]["version"])` 写入 SQL `knowledge_relations.subject_version`，确保关系 JSON 与 SQL 列同源记录取证时的冻结版本，普通人工编辑推进对象版本不再改写既有关系取证版本。无法从现存记录反推真实历史取证版本的存量数据保留原记录，不做猜测性回填。补充两项 Rust 集成测试（[semantic_preparation.rs](../crates/data-agent/tests/semantic_preparation.rs)，6/6 通过）。
+   - **撤权/停用后旧回执、页面与稳态模型输入防御核验：** 在 [proposals/store.rs](../crates/data-agent/src/modules/knowledge/storage/proposals/store.rs) 与 [semantic_governance.rs](../crates/data-agent/src/use_cases/semantic_governance.rs) 为私人草稿列表及 `POST /knowledge-proposals` 幂等重放补齐证据对象的平台表读权核验（保留停用文档下本人草稿可见性，阻断撤表草稿回流）；在 [data_tools/registration.rs](../crates/data-agent/src/use_cases/data_tools/registration.rs) `replay_receipt_in_tx` 为 `propose_semantic_change` 补齐目标对象读权、启用态与证据核验（停用/撤表返回 `409 stale_context`，普通版本修订仍可重放）。新增 [check-revocation-receipt-authority.mjs](../tests/mvp/check-revocation-receipt-authority.mjs) 并接入 [Makefile](../Makefile) `verify-task-history`，在语义文档停用与平台撤表双分支完成 L1（全部带来源写/答复旧回执重放、账本与预算幂等；撤表恢复后全量恢复可读，文档停用再启用推进版本 `v1 -> v3` 后历史来源/查询/报告/待确认方法/提案等路径恢复可读，而 3 个严格精确版本绑定工具 `manage_personal_asset` / `prepare_analysis_answer` / `present_analysis_answer` 按防漂移契约继续保持 `text_unavailable` / `409 stale_context`）、L2（真实 Chromium 16 张截图验证报告、查询卡、完整表格、已提交回复与待确认方法草稿预览撤下与恢复，以及文档改版后的精确版本防漂移保护）与 L3（本地 `127.0.0.1` 协议替身三轮续聊，含 Turn 2 检查点重置与 Turn 3 新检查点稳态续聊，共 30 次本地请求、`0` 次外部模型请求；7 类受保护来源/派生标记在 Turn 2 与 Turn 3 六个消息桶全部 `0` 命中，可读对照、独立用户提问及按既有契约保留的本人任务说明/私有草稿正常保留）。原始收据见 `.local/checks/pre-ontology-closeout-20261203-w79nnrci/privacy/result.json` 及 `privacy/screenshots/`（默认回归输出目录为 `.local/checks/revocation-receipt-authority/`）；全部 13 项既有官方权限/文本权威/浏览器回归全绿。
+3. **验收与要求变更：**
+   - **[check-source-preparation.mjs](../tests/mvp/check-source-preparation.mjs)（第 104–137 行）**
+     - **原值：** 第 104–107 行直接从 `GET /knowledge/:id` HTTP 详情响应读取内部字段 `knowledge.semantic_relations` 验证关系数量、谓词与引文。
+     - **新值：** 改为断言维护 HTTP 列表、详情、写回执及幂等重放均省略 `semantic_relations`，并直接查询 `knowledge_relations` 表核对多批整理（`eventsTable` 冻结取证版本）与单批整理（`tinyTable` 冻结版本 `1`）的 SQL `subject_version` 及 JSON `body.subject.version` 同源一致，且在人工 `PATCH` 推进对象版本后保持原取证版本不变。
+     - **原因与独立依据：** 对齐合议稿第 2 条确定的维护 HTTP 省略内部可选 `semantic_relations` 与关系取证版本不可被普通编辑改写的契约。
+     - **影响范围：** 仅调整关系断言读取面并补强单/多批与编辑后版本不变量；原分批整理预算、陈述、支持引用与中断 `unknown` 断言全部保留。
+4. **README 与合成截图同步、I3 缺口与独审闭环：** 在隔离合成座舱语音环境（`docs/sources/cockpit`，`1440 × 1060`，`officialRequests: 0`）重拍并更新 [docs/images/](images/README.md) 五张当前界面截图，同步更新 [README.md](../README.md) 的免费启动命令、角色与停用/撤权边界、宽屏停靠交互与本地验证入口。经核对，172 个已声明 I3 验收输入仍缺 112 个（含 `.local/dogfood-runs/qa-usability-20261116/results.json` 与 `trajectory-results.json`，清单见 `.local/checks/pre-ontology-closeout-20261203-w79nnrci/input-inventory.json` 与 `score-filename-search.json`）；历史真实模型成绩原样保留（核心 21/21；100 题 32 通过 / 2 部分通过 / 66 未跑；10 条轨迹 2 部分通过 / 8 未跑），完整 `I3-SEMANTIC-DOGFOOD` 保持 `active`（`review.status: "pending"`），本体研究留存 `.local/research/ontology-20261203/` 供下一版本使用。`data-audit` 已完成两轮独立审查并给出 **`PASS`**（首轮检出 1 项阻塞与 2 项次要问题，返修后第 2 轮复审全部闭环）：独立全新空库冷启动 API 就绪 **`40.51s`**（`<= 75s`，81 迁移 / 547 知识对象 / 退出码 `0`）、独立 `semantic_preparation` 6/6、独立 `check-source-preparation.mjs` 及带 `--out` 与无参两轮 `check-revocation-receipt-authority.mjs`（各 30 次本地协议调用、`officialRequests: 0`、16 张截图、冻结收据未改写）均通过，20 个改动/新增文件、34 个构建产物与 `CURRENT.md` 第 1–1297 行指纹核验一致。独审报告与收据见 `.local/checks/pre-ontology-closeout-20261203-w79nnrci/audit/independent-review.md`、`audit/result.json` 与 `audit/privacy-independent/result.json`。
+
 ## I3 停用文档的读取与恢复（2026-12-02 至 12-03）
 
 按用户确认的规则，普通成员在数据字典、详情 API、历史版本和整篇文档均读不到已停用文档的正文，纠错对比中系统复制的原文同样撤下。文档负责人和本空间超级维护者可以查看、恢复，平台资料仍须另行核权。目录在分组和分页前过滤，混合章节只交付可读部分。页面在收到变更、重新聚焦、刷新与新登录后均按当前权限处理已读正文；临时服务故障期间保留维护者尚未保存的编辑。
@@ -1305,6 +1326,16 @@
 **验收与要求变更。** 原目录用例要求普通成员在停用筛选看到 2 个对象，分别为文档和指标。新预期为仅返回同一条停用指标，另验文档负责人和超级维护者分别恢复同一文档。依据为本轮明确的文档权限决定。浏览器验收使用重建的发布前端及经 81 个迁移初始化的数据库副本，启动 API 前预热数据库连接。原版全新库 75 秒冷启动、停用后后续轮次和带引文写回执的模型传输、原始评分材料仍缺证据。完整 I3 保持 `active`。
 
 本机收据目录为 `.local/checks/disabled-document-access-20261202-leseo0y2/`。独审结论见其中的 `audit/independent-review.md`，独立原始结果见 `audit-http-independent/result.json` 与 `audit-browser-independent/result.json`。
+
+## I3 同事试用前的免费核验（2026-12-01 至 12-02）
+
+候选为 `f4a6b08`，多人试用暂停。维护者停用一份独立语义文档后，普通成员在数据字典的“全部对象”里仍能打开标有“已停用”的文档并看到原文。全新浏览器登录和刷新均可见，保持启用的对照文档也可读。详情 API 同样返回正文。此处已经定位到目录与详情读取，旧回执向模型重新交付这段正文尚缺直接证据。
+
+- **平台撤表和模型续聊。** 普通成员失去目标表读权后，目标对象返回 404，私人草稿面板隐藏对应项，保留可读对照。首次和后一次续聊各捕获两次本地模型协议请求，均未出现目标来源原文。后一次请求的任务上下文包含先前由模型替身写入的任务说明。语义文档停用后的首次续聊也未发送原文，后一次续聊缺实测。带来源原文的正式报告在独立暖库通过四组 Rust HTTP 与工具断言。
+- **候选与启动。** API、Worker、前端入口及其引用的 JS、CSS 均已重建并逐项复算指纹。免费模式使用本地模型、词法检索、内置记忆，并关闭模型预填。原版启动器两次从全新库启动，API 分别在 75.02 秒与 75.12 秒超时。暖库中的普通成员与超级维护者角色对照通过。
+- **评分与其余缺口。** 三个登记工作树均缺两份原始评分文件。历史记录为核心 21/21，100 题中 32 项通过、2 项部分通过、66 项未跑，10 条轨迹中 2 条部分通过、8 条未跑。本次没有重新评分。172 个验收输入中缺 112 个。原样旧回执恢复回归超时，含来源引文的原始写回执重放、语义停用后的稳态模型输入仍待补证。完整 I3 继续为 `active`，完整审查为 `pending`。
+
+本轮原始收据与独立审查归档于 `.local/checks/p0-trial-readiness-20261201-5bs4ykbx/`。详情页补测见 `privacy/revision/`，正式冷启动复测见 `build/cold-recheck/`。本轮项目付费模型请求为零。
 
 ## 工作台与语义/资产体验联合改版、实机复测收尾与独立审计闭环（2026-11-26 UX 增量）
 

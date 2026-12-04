@@ -8,11 +8,11 @@ Data Agent 是面向产品、算法、数据分析和数据开发的工作台。
 
 [快速开始](#快速开始) · [功能预览](#功能预览) · [软件架构](#软件架构) · [验证与边界](#验证与边界) · [文档导航](#文档导航)
 
-**当前版本为本地内测版。** 工作台运行 Pi SDK 1.4.0，内置合成座舱语音资料。你可以查看共享语义、让 Agent 起草 SQL，在对话中确认执行，刷新后继续查看结果和报告。平台查询使用可执行的合成数据，正式身份和真实数据平台仍待接入。[本地运行方式](#快速开始)
+**当前版本为本地内测版（本体建模留到下一版本）。** 工作台运行 Pi SDK 1.4.0，内置合成座舱语音资料。你可以查看共享语义、让 Agent 起草 SQL，在对话中确认执行，刷新后继续查看结果和报告。平台查询使用可执行的合成数据，正式身份与真实数据平台仍待接入，同事试用保持暂停。[本地运行方式](#快速开始)
 
-真实 Flash/high 已完成从核对草稿、确认执行到刷新查看结果的流程。限定字段精读、用旧游标翻到第二页，以及把九月草稿改为八月，在受控模型和隔离 MySQL 中均已验证。真实模型在同一条限定三列的跨月原题上仍为部分通过，最后一次收到十三列，两轮都没有保存草稿。21 个核心用例的已有成绩通过，整体 Dogfood 验收仍开放。[验证与边界](#验证与边界) · [当前记录](docs/CURRENT.md)
+真实 Flash/high 历史记录保留不变：核心 21 个用例历史成绩通过，100 题历史记录为 32 通过、2 部分通过、66 未跑，10 条轨迹为 2 部分通过、8 未跑；因 172 个已声明 I3 验收输入中仍缺 112 个（含 `.local/dogfood-runs/qa-usability-20261116/` 下的 `results.json` 与 `trajectory-results.json`），整体 Dogfood（`I3-SEMANTIC-DOGFOOD`）仍保持 `active` / 待验收，本轮仅做免费本地工程核验，不发起付费模型调用。[验证与边界](#验证与边界) · [当前记录](docs/CURRENT.md)
 
-封面与四张概念说明图由 GPT Image 生成；五张功能截图来自当前应用的隔离合成环境，工具选择由脚本控制，不代表真实模型回答质量。[图片来源与生成提示词](docs/images/README.md)。
+封面与四张概念说明图由 GPT Image 生成；五张功能截图于 2026-12-04 来自当前构建的隔离合成座舱语音环境（`合成座舱语音空间`），工具选择由脚本控制且真实模型请求为 0，不代表真实模型回答质量。[图片来源与生成提示词](docs/images/README.md)。
 
 ## 功能预览
 
@@ -38,9 +38,13 @@ Data Agent 是面向产品、算法、数据分析和数据开发的工作台。
 | 指标、业务文档等独立对象 | 当前空间的 Datasight 表维护人可以创建，首次人工创建者自动成为负责人 |
 | 共享语义的管理 | 超级维护者可修改全部共享语义、调整独立对象归属；引用关系不传播编辑权 |
 
-其他用户发现口径有误，可以先保存私人纠错草稿，核对共享内容后提交建议。负责人可驳回，或接受后核对、编辑并保存。接受建议不会自动改写正式语义。页面展示对象负责人和本人可做的操作。
+其他用户发现口径有误，可以先保存私人纠错草稿，核对共享内容后提交建议。负责人可驳回，或接受后核对、编辑并保存。接受建议不会自动改写正式语义。普通用户主导航与页头显示为只读**数据字典**（保留纠错入口），维护者与超级维护者显示为**语义管理**，页面按服务端返回展示对象负责人和本人可做的操作。
 
-Data Agent 的语义维护角色与平台表权限分别校验。语义检索和详情使用平台为当前用户返回的可读表集合，相关字段、指标、关系及查询案例沿表授权。平台在提交 SQL 和读取已保存结果时核对当前权限。本地实现由合成平台提供，真实 Datasight 接入仍待验证。[语义维护设计](docs/semantic-retrieval-design.md#117-跨用户纠错与共享语义维护)
+Data Agent 的语义维护角色与平台表权限分别校验：
+- 语义检索和详情使用平台为当前用户返回的可读表集合，相关字段、指标、关系及查询案例沿表授权；平台在提交 SQL 和读取已保存结果时核对当前权限。
+- 业务文档停用后，普通成员在数据字典目录、详情 API、历史版本、整篇文档以及纠错对比的 `original_value` 均读不到其正文；只有该文档负责人或本空间超级维护者可查看并重新启用（仍与平台表读权取交集）。
+- 维护 HTTP 列表、详情、整篇文档、写回执及幂等重放均省略内部可选字段 `semantic_relations`；语义关系落库记录与 JSON 保持取证时的冻结 `subject_version`，后续人工编辑推进对象头版本不会改写旧关系取证版本。
+- 平台撤表或文档停用后，关联的已保存报告、查询结果、已提交助手回复及旧回执重放均受控撤下或返回 `stale_context` / `not_available`，后续续聊（含重置检查点与稳态续聊）不向模型回流受保护来源正文；仍可读对照资料、本人独立提问，以及按契约保留的本人私有草稿（表读权仍在时）与本人任务说明保持正常可用。本地实现由合成平台提供，真实 Datasight 接入仍待验证。[语义维护设计](docs/semantic-retrieval-design.md#117-跨用户纠错与共享语义维护)
 
 ![当前语义管理页面：按表浏览合成语音链路资料，查看业务含义、结构化规则与维护入口](docs/images/semantic-management.jpg)
 
@@ -53,10 +57,10 @@ Data Agent 的语义维护角色与平台表权限分别校验。语义检索和
 *通过聊天授权执行，查询在后台运行。结果可保存为分析依据、组成本人报告；每条新 SQL 仍须单独授权。*
 
 1. 提问与澄清：Agent 检索表、字段、指标和业务文档；缺少必要信息时主动询问。
-2. 查看 SQL：展示 SQL、参数和口径依据，可以复制，也可以继续补充条件。
+2. 查看 SQL：确认前（`not_submitted`）默认直接展开 SQL 与绑定参数供审阅，可以复制，也可以继续补充条件；查询检查边界同时对聚合查询中的未分组裸列做歧义拦截（`ungrouped_aggregate_column`），防止 SQLite 非标准方言把全表合计误挂到单行维度值。
 3. 聊天取数：说“执行这条”或“改成 8 月，再执行”。Pi 理解意图，服务端校验权限、只读和版本，并将这条用户消息与最终 SQL 绑定。只修改条件不会执行。同一句明确授权的多条既有 SQL 可一起确认，分别运行，并保持原消息和预算归属。
 4. 后台查询：执行中的查询留在对话里，可以单独停止；输入框持续可用，同一对话可以发起多条 SQL。完成后在对话通知，点击“查看结果”回到对应查询。
-5. 预览与下载：表格及图表预览前 10 行，最终 SQL 和参数可查看、复制；“下载 CSV”取得该查询已保存的结果。当前合成平台最多保存 1,000 行，超出时提示截断。
+5. 预览与下载：已完成查询优先展示结果表（数值列右对齐并附列统计）与图表，完整 `实际执行的 SQL` 默认折叠按需展开；支持复制 SQL、查看完整表格和流式“下载 CSV”。当前合成平台最多保存 1,000 行，超出时提示截断。
 
 深入分析可沿已有结果补读、比较、拆解趋势与变化贡献，保存带具体查询引用的分析依据，并组装本人报告。图表与文字引用同一条件和结果；结果过期、撤权或依据失效后需重新调查。每条新 SQL 仍需被聊天授权明确覆盖；用户可一次授权多条已展示的 SQL。成功查询的数值先核对实际结果、统计和参数引用，随后逐步显示解释，定稿与刷新后正文一致。单个比例可按百分比和指定精度展示，缺少的差值或跨值比率仍先补 SQL。普通调查和操作确认也保留流式显示。
 
@@ -68,7 +72,7 @@ Data Agent 的语义维护角色与平台表权限分别校验。语义检索和
 
 ![本人分析报告中的语音任务达成率、精确数值、解读范围与查询来源](docs/images/analysis-report.png)
 
-*同一份已保存结果用于文字与图表，百分比由查询计算。报告保留来源条件、计算引用与限制说明，可随时返回对话继续核对。*
+*1440 × 1060 宽屏下停靠在对话右侧的本人分析报告（单一 `← 返回对话` 入口）。同一份已保存结果用于文字与折线图，百分比由查询计算，并保留来源条件与解读范围。*
 
 输入框工具栏可选管理员启用的模型和对应思考强度；DeepSeek 部署首次导入 Flash / Pro。选择随对话保存，从下一条消息生效。生成中的回复与后台查询的结果解释继续使用原请求配置。
 
@@ -88,7 +92,7 @@ Data Agent 的语义维护角色与平台表权限分别校验。语义检索和
 
 历史在工作台侧栏，同一对话可持续多轮、多项分析。新对话选用 Skill 或切换页面时保留未发草稿和模型选择；发送回执未确认时，按原消息重试，保留后来输入的内容。手机导航、资料和长表格各自滚动，返回对话可继续输入。空闲页面减少刷新，返回时重新核对状态。
 
-桌面窗口宽度达到 1280 像素时，报告、完整结果表和口径依据在对话右侧打开。拖拽分隔线或用方向键调整宽度，切换页签保留阅读位置，定位左栏查询时可继续看报告。窄屏沿用弹层。生成时可展开运行进度，结束后可从对应回复回看已记录的工具步骤、可读目标名称和耗时。
+桌面窗口宽度达到 1280 像素时，报告、完整结果表和口径依据默认以 48% 宽度停靠在对话右侧（可拖拽分隔线或用方向键在 36%–60% 间调整）。面板固定顶栏保留单一真实目的地返回按钮（`← 返回对话` / `← 返回分析报告`），切换页签与切层保留阅读位置与焦点，定位左栏查询时可继续看报告；窄屏沿用弹层。输入区支持原位打开分析方法面板（新对话为 `＋ 选用分析方法`，会话中为 `✧ 分析方法`）直接筛选与选用，无需跳离对话。生成时可展开运行进度，结束后可从对应回复回看已记录的工具步骤、可读目标名称和耗时。
 
 查询结果支持按业务表头流式导出 CSV，当前结果页显示每列的最小值、最大值、空值及去重计数。查看和下载都使用当前表权限。语义详情的血缘图展示可读的上下游关系，可以打开依赖的 Skill，并分页查看完整的直接引用。待核对的个人方法可以先预览正文，再核对保存或丢弃。
 
@@ -200,42 +204,47 @@ React 负责交互，Rust 负责业务约束，Pi SDK 负责唯一的 Agent 循�
 
 ## 快速开始
 
-当前验证环境是 macOS ARM64。需要 Node 26.8.1 / npm 11.19.0、Rust 1.99.0、Python 3.10+、Make、Colima 和 Docker CLI / Compose。依赖与镜像按锁文件固定，首次安装需要联网下载。其他系统尚未按同一启动流程验收。
+主验证环境为 macOS ARM64（Colima + Docker Compose），同时已适配 Linux x86_64。需要 Node 26.8.1 / npm 11.19.0、Rust 1.99.0、Python 3.10+、Make、Colima（macOS）与 Docker CLI / Compose。依赖与镜像按锁文件固定，首次安装需要联网下载。若系统默认 `PATH` 命中旧版 Node，请先将 Node 26.8.1（例如 Apple Silicon Homebrew 的 `/opt/homebrew/bin`）置于 `PATH` 前端。
 
 ```sh
 git clone https://github.com/yaoziyaoguai/data_agent.git
 cd data_agent
 make setup-node setup-rust
 make infra-up
+make build
 make dev
 ```
 
-打开 [http://127.0.0.1:5173/](http://127.0.0.1:5173/)，用启动器生成的 `.local/development-cockpit/identities.json` 中 `alice` 或 `bob` 的值登录。该文件只保存在本机；Alice 用于超级维护者试用，Bob 用于普通用户试用。表维护者账号需按[开发指南](docs/development.md)配置 mock 表归属并同步。
+打开 [http://127.0.0.1:5173/](http://127.0.0.1:5173/)，用启动器生成的 `.local/development-cockpit/identities.json` 中 `alice` 或 `bob` 的值登录。该文件只保存在本机；`alice` 为超级维护者（可见“语义管理”与“模型配置”），`bob` 为普通用户（只读“数据字典”，无模型配置入口）。表维护者账号需按[开发指南](docs/development.md)配置 mock 表归属并同步。
 
-Ctrl+C 关闭应用进程，数据库与会话保留；结束后可用 `make infra-down` 停止基础服务，或用 `make vm-stop` 停止项目虚拟机。
+Ctrl+C 关闭应用进程，数据库与会话保留；结束后可用 `make infra-down` 停止基础服务，再在确认无其他负载后用 `make vm-stop` 停止项目专属 Colima 虚拟机。
 
-默认使用本地模拟模型和词法检索，无需模型密钥，不调用付费向量接口。默认资料为座舱语音交互链路，可以先问“查2026年9月语音任务达成率”，查看 SQL 后说“执行这条”；也可问“ASR耗时怎样统计”或“语音交互链路有哪些表”。模拟模型只支持这些固定演示及达成率按天、按车型分组；多轮修订和自由调查需要切换真实模型。
+默认使用本地模拟模型和词法检索，无需模型密钥，不调用付费向量接口。也可以显式运行完全零费用的独立实例，或用 `--check` 在全新空库复验正式启动器的 75 秒 API 就绪门限（本轮三次全新空库实测 API 就绪 22.51–23.84 秒）：
+
+```sh
+# 显式零费用运行（独立目录与空闲端口偏移，关闭预填与 Mem0，不触碰已有试用库）
+PI_OFFLINE=1 python3 scripts/development.py \
+  --model mock --retrieval lexical --memory builtin --prefill disabled \
+  --runtime-dir .local/checks/free-local-demo --port-offset 21000
+
+# 全新空库冷启动门限自检（启动并校验四项服务就绪后自动退出）
+PI_OFFLINE=1 python3 scripts/development.py --check \
+  --model mock --retrieval lexical --memory builtin --prefill disabled \
+  --runtime-dir .local/checks/cold-start-demo --port-offset 21000
+```
+
+默认资料为座舱语音交互链路，可以先问“查2026年9月语音任务达成率”，查看 SQL 后说“执行这条”；也可问“ASR耗时怎样统计”或“语音交互链路有哪些表”。模拟模型只支持这些固定演示及达成率按天、按车型分组；多轮修订和自由调查需要切换真实模型。
 
 | 运行方式 | 入口与说明 |
 | --- | --- |
-| 正式工作台，本地模拟 | `make dev`；运行 React、Rust、Pi 与可执行合成平台 |
+| 正式工作台，本地模拟 | `make dev` 或上述显式 `--model mock --retrieval lexical --memory builtin --prefill disabled`；运行 React、Rust、Pi 与可执行合成平台 |
 | 真实 Flash + Mem0 | 先 `make setup-memory`，再按[模型配置](docs/development.md#6-真实模型小样与取消)和[记忆配置](docs/development.md#7-mem0个人记忆)启动；需要模型及 embedding 凭据、生成模型 profile 和共享向量维护 profile |
 
 交互预览以正式工作台的本地模拟模式为准。[早期原型](prototype/index.html) 保留为设计归档。
 
 超级维护者可从主导航“模型配置”添加服务地址、API Key和具体Model ID，管理能力、启停和新对话默认值。支持Pi原生Chat Completions、Responses、Anthropic Messages，兼容服务不要求Model ID已在SDK目录中；普通用户仅选择已启用模型。配置加密保存，修改影响新消息，旧消息与恢复沿原版本；停用阻止后续请求。操作与主密钥备份见[接入聊天模型](docs/development.md#通过管理页接入聊天模型)。
 
-本地服务默认监听回环地址。`.env.example` 和 `apps/memory/config.example.json` 提供配置格式。凭据、运行数据库、会话和日志保存在被 Git 忽略的本地目录。新运行统一使用现行工具合同，公共正文默认采用 `archive`。试用实例可以显式选择 `--public-content-retention latest_only`。启动方式、端口、恢复及索引重建见[开发指南](docs/development.md)。
-
-本轮可用性收口的免费工程实例应使用独立运行目录、模拟模型和词法检索，并显式关闭维护收费通道；下面的命令会启动自己的 Worker，不用于恢复含收费待办的旧试用库：
-
-```sh
-python3 scripts/development.py --model mock --prefill disabled --memory builtin --retrieval lexical \
-  --public-content-retention latest_only \
-  --runtime-dir .local/checks/usability-local/runtime --port-offset 30000
-```
-
-端口空闲时，Web 为 `35173`、API 为 `38780`、Pi Bridge 为 `38781`、合成平台为 `38790`；此模式不启动 Mem0，也不验证真实模型或 embedding 效果。真实维护需要先有当前有效的模型与向量通道授权，再完成新增/变更来源的整理、索引和检索回源验证。保留旧试用库、已发调用和 unknown 时，须沿原配置与账本恢复，不能套用这条新实例命令。
+本地服务默认监听回环地址。`.env.example` 和 `apps/memory/config.example.json` 提供配置格式。凭据、运行数据库、会话和日志保存在被 Git 忽略的本地目录。新运行统一使用现行工具合同，公共正文默认采用 `archive`。试用实例可以显式选择 `--public-content-retention latest_only`。启动方式、端口、恢复及索引重建见[开发指南](docs/development.md)。保留含收费待办的旧试用库时，须沿原配置与账本恢复，不能套用上述新空库零费用命令。
 
 自然聊天代表使用现有 runner 的 `--interaction conversation --cases S02 --output .local/checks/s02-conversation-attempt.json`，先以 `--check` 验证无费用协议链；获得有效费用授权后才用 `--run --model-profile <原配置>`。输出路径必须是尚不存在的 `.local/*.json`。该模式验证“先给草稿→用户聊天明确执行→原结果解释→同一对话浏览器刷新”，数值、文字语义和浏览器结果分别记录。省略交互参数仍是原 16 题入口，其中 S02 的按钮确认属于兼容接口；单代表不替代完整 16 题语义审查。
 
@@ -251,7 +260,11 @@ python3 scripts/development.py --model mock --prefill disabled --memory builtin 
 
 ### 当前版本验证
 
-本次工作台在隔离 MySQL、合成平台和 Chromium 中通过了报告与撤权回归 16 项、查询边界回归 10 项、Dogfood 可读性回归 5 项。验收覆盖宽屏停靠、移动端、流式 CSV 与撤权恢复、三栏血缘及实时步骤，真实模型调用为 0。离线构建和 Rust、TypeScript 双侧契约检查通过，共核对 696 个契约样例。[当前验收记录](docs/CURRENT.md#p2-强类型部署配置与工作台本地验收通过)
+本轮本体引入前收尾仅做免费本地工程核验（真实模型调用为 `0`，同事试用保持暂停，本体建模留到下一版本）：
+- **正式启动器冷启动与角色核验**：使用未修改的 `scripts/development.py --model mock --retrieval lexical --memory builtin --prefill disabled`，在三个独立全新空库上均通过 75 秒 API 就绪门限（API 就绪 `22.51–23.84s`，均完成 81 个迁移与 547 个知识对象初始化），并在同实例通过未登录 `401`、`alice` 超级维护者、`bob` 普通成员与 Vite 代理/页面 22/22 项断言。
+- **知识维护接口、关系取证版本与撤权回执**：确认维护 HTTP 列表/详情/整篇文档/写回执及幂等重放均省略内部字段 `semantic_relations`；确认语义关系 JSON `subject.version` 与 SQL `knowledge_relations.subject_version` 同源保存取证时的冻结版本，人工编辑不改写旧取证版本；在文档停用与平台撤表双分支完成 L1（旧回执重放与账本幂等）、L2（真实 Chromium 16 张截图核验报告、查询卡、完整表格、已提交回答与方法草稿预览撤下/恢复）与 L3（本地 `127.0.0.1` 协议替身连续三轮续聊，7 类受保护来源/派生标记在 Turn 2 检查点重置与 Turn 3 稳态续聊的六个消息桶全部 `0` 命中，可读对照、独立用户提问及契约允许的任务/私有草稿正常保留）。
+- **静态、架构与契约门禁**：离线构建、Rust `fmt`/`clippy -D warnings`、TypeScript 类型检查、架构边界检查以及 707 个 Rust/TypeScript 双侧契约样例全部通过。
+- **尚未收齐的 I3 缺口**：172 个已声明 I3 验收输入中仍缺 112 个（含 `.local/dogfood-runs/qa-usability-20261116/results.json` 与 `trajectory-results.json`）；真实模型历史成绩保持历史记录不变（核心 21/21；100 题：32 通过、2 部分通过、66 未跑；10 条轨迹：2 部分通过、8 未跑），不补算或改写原分母，完整 `I3-SEMANTIC-DOGFOOD` 仍为 `active`（完整审查 `pending`）。[当前验收记录](docs/CURRENT.md#本体引入前的版本收尾与免费核验闭环2026-12-03-至-12-04)
 
 ### 已有证据
 
@@ -285,14 +298,21 @@ python3 scripts/development.py --model mock --prefill disabled --memory builtin 
 ### 在本机检查
 
 ```sh
-# 无模型调用的静态与离线检查
-make verify verify-code verify-contracts
+# 无模型调用的静态、架构与离线契约检查
+PI_OFFLINE=1 make verify verify-code verify-contracts verify-architecture
 
-# 启动本项目基础设施后，构建并串行运行工作台专项
+# 启动本项目基础设施后，构建并串行运行冷启动、权限、知识维护与工作台专项
 make build
-node tests/mvp/check-analysis-reports-browser.mjs
-node tests/mvp/check-query-boundaries.mjs
-node tests/mvp/check-dogfood-readability.mjs
+PI_OFFLINE=1 python3 scripts/development.py --check \
+  --model mock --retrieval lexical --memory builtin --prefill disabled \
+  --runtime-dir .local/checks/cold-start-check --port-offset 21000
+PI_OFFLINE=1 node tests/mvp/check-source-preparation.mjs
+PI_OFFLINE=1 node tests/mvp/check-disabled-document-access.mjs
+PI_OFFLINE=1 node tests/mvp/check-disabled-document-visibility-browser.mjs
+PI_OFFLINE=1 node tests/mvp/check-revocation-receipt-authority.mjs
+PI_OFFLINE=1 node tests/mvp/check-analysis-reports-browser.mjs
+PI_OFFLINE=1 node tests/mvp/check-query-boundaries.mjs
+PI_OFFLINE=1 node tests/mvp/check-dogfood-readability.mjs
 
 # 其他业务回归，在同一台机器上串行运行
 make verify-query-workflow verify-knowledge-workflow
