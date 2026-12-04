@@ -146,6 +146,7 @@ pub async fn write(
                             &mut receipt,
                         )
                         .await?;
+                        omit_internal_http_fields(&mut receipt);
                         contracts::validate("KnowledgeObject", &receipt)?;
                         tx.commit().await?;
                         return Ok(receipt);
@@ -205,6 +206,7 @@ pub async fn write(
     // 保存文档原文（创建或改版）即排队语义准备；独立文档不登记原文向量目标。
     crate::use_cases::knowledge_documents::register_document_preparation_in_tx(&mut tx, &v).await?;
     crate::use_cases::semantic_governance::decorate_in_tx(&mut tx, ctx, &mut v).await?;
+    omit_internal_http_fields(&mut v);
     contracts::validate("KnowledgeObject", &v)?;
     if changes_authority {
         tx.notify(crate::live_changes::Change::Authority {
@@ -345,6 +347,7 @@ pub async fn edit_entries(
     .await?;
     crate::use_cases::knowledge_documents::register_document_preparation_in_tx(&mut tx, &v).await?;
     crate::use_cases::semantic_governance::decorate_in_tx(&mut tx, ctx, &mut v).await?;
+    omit_internal_http_fields(&mut v);
     contracts::validate("KnowledgeObject", &v)?;
     tx.commit().await?;
     Ok(v)
@@ -368,9 +371,12 @@ pub async fn edit_batch(
     for group in &input.objects {
         authorize_edit_in_tx(&mut tx, ctx, &group.object_id).await?;
     }
-    if let Some(receipt) =
+    if let Some(mut receipt) =
         knowledge::begin_entry_batch_in_tx(&mut tx, ctx, &input.operation_id, &command).await?
     {
+        for object in receipt["objects"].as_array_mut().into_iter().flatten() {
+            omit_internal_http_fields(object);
+        }
         tx.commit().await?;
         return Ok(receipt);
     }
@@ -410,6 +416,7 @@ pub async fn edit_batch(
         crate::use_cases::knowledge_documents::register_document_preparation_in_tx(&mut tx, object)
             .await?;
         crate::use_cases::semantic_governance::decorate_in_tx(&mut tx, ctx, object).await?;
+        omit_internal_http_fields(object);
     }
     let receipt = json!({"objects":objects});
     knowledge::record_entry_batch_in_tx(&mut tx, ctx, &input.operation_id, &command, &receipt)

@@ -128,6 +128,20 @@ pub async fn draft(pool: &MySqlPool, ctx: &AccessContext, input: Value) -> Resul
     let mut tx = AppTx::begin(pool).await?;
     let command = json!({"action":"draft","input":input});
     let v = if let Some(v) = knowledge::corrections::begin_in_tx(&mut tx, ctx, &command).await? {
+        // 私人草稿幂等重放与列表同口径：仅核平台表读权，保留停用文档下本人草稿可见性。
+        let object = v["object_id"]
+            .as_str()
+            .ok_or(Error::new("invalid_evidence"))?;
+        knowledge::check_read_access_in_tx(&mut tx, ctx, object).await?;
+        for ev in v["evidence"]
+            .as_array()
+            .ok_or(Error::new("invalid_evidence"))?
+        {
+            let ev_object = ev["object_id"]
+                .as_str()
+                .ok_or(Error::new("invalid_evidence"))?;
+            knowledge::check_read_access_in_tx(&mut tx, ctx, ev_object).await?;
+        }
         v
     } else {
         super::knowledge::check_refs_in_tx(&mut tx, ctx, &input["evidence"]).await?;

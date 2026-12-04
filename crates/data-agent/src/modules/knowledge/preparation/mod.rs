@@ -49,12 +49,4 @@ pub(super) fn project_object(object: &mut Value) {
                 .unwrap_or_else(|| json!([]));
         }
     }
-    for relation in object
-        .get_mut("semantic_relations")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-    {
-        relation["subject"]["version"] = version.clone();
-    }
 }

@@ -314,6 +314,7 @@ verify-task-history:
 	node tests/mvp/check-task-text-authority.mjs
 	node tests/mvp/check-context-dependencies.mjs
 	node tests/mvp/check-analysis-reports-browser.mjs
+	node tests/mvp/check-revocation-receipt-authority.mjs
 
 .PHONY: verify-query-workflow verify-knowledge-workflow verify-mvp-browser verify-mvp-regression
 verify-query-workflow:

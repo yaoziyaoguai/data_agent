@@ -256,6 +256,12 @@ pub(in crate::modules::knowledge) async fn persist_in_tx(
         .flatten()
     {
         contracts::validate("SemanticRelation", relation)?;
+        // 关系落库版本必须取自关系自身取证时的 subject.version，保证与关系 JSON 同源一致。
+        let subject_version = epoch(
+            relation["subject"]["version"]
+                .as_str()
+                .ok_or(Error::new("invalid_input"))?,
+        )?;
         let reference = &relation["target"];
         let (kind, target) = if reference["kind"] == "source" {
             (
@@ -266,7 +272,7 @@ pub(in crate::modules::knowledge) async fn persist_in_tx(
             (Some("knowledge"), reference["ref"]["object_id"].as_str())
         };
         sqlx::query("INSERT INTO knowledge_relations(relation_id,space_id,subject_id,subject_version,predicate,target_kind,target_id,body) VALUES(?,?,?,?,?,?,?,?)")
-            .bind(relation["relation_id"].as_str()).bind(&ctx.space_id).bind(id).bind(version).bind(relation["predicate"].as_str())
+            .bind(relation["relation_id"].as_str()).bind(&ctx.space_id).bind(id).bind(subject_version).bind(relation["predicate"].as_str())
             .bind(kind).bind(target).bind(sqlx::types::Json(relation)).execute(tx.connection()).await?;
     }
     Ok(())

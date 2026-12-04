@@ -101,10 +101,40 @@ try{
  }
  assert.ok(description.effective_value.includes('合成陈述'));
  assert.equal(description.review_state,'unverified');
- assert.equal(knowledge.semantic_relations.length,1);
- assert.equal(knowledge.semantic_relations[0].predicate,'computes');
- assert.ok(knowledge.semantic_relations[0].citations.every(c=>c.source.id===eventsSource&&c.revision==='1'));
- checks.push('长正文来源分批整理到ready，陈述/关系/支持引用全部绑定来源修订并结算预算');
+ assert.equal(knowledge.semantic_relations,undefined,'维护详情响应必须省略内部字段semantic_relations');
+ const listedEvents=(await h.request('/knowledge?directory=all&q=event_stream')).value.objects;
+ assert.ok(listedEvents.some(o=>o.id===eventsTable),'目录列表应包含已同步表对象');
+ assert.ok(listedEvents.every(o=>o.semantic_relations===undefined),'维护列表响应必须省略内部字段semantic_relations');
+ const readRelations=subjectId=>h.sql(`SELECT JSON_OBJECT('predicate',predicate,'subject_version',subject_version,'body',body) FROM knowledge_relations WHERE subject_id='${subjectId}'`);
+ const eventsLastBatchVersion=editionOne.at(-1).objects.find(o=>o.id===eventsTable).version;
+ assert.equal(Number(knowledge.version),Number(eventsLastBatchVersion)+1,'整理应推进表对象头版本高于最后一次取证版本');
+ const eventsRelations=readRelations(eventsTable);
+ assert.equal(eventsRelations.length,1);
+ assert.equal(eventsRelations[0].predicate,'computes');
+ assert.ok(eventsRelations[0].body.citations.every(c=>c.source.id===eventsSource&&c.revision==='1'));
+ assert.equal(Number(eventsRelations[0].subject_version),Number(eventsLastBatchVersion),'关系SQL subject_version必须记录取证时的冻结版本');
+ assert.equal(eventsRelations[0].body.subject.version,eventsLastBatchVersion,'关系JSON subject.version必须与SQL subject_version同源');
+ const tinyTable=h.sql(`SELECT JSON_OBJECT('id',id) FROM knowledge_objects WHERE source_id='${tinySource}' AND kind='table'`)[0].id;
+ const tinyKnowledge=(await h.request('/knowledge/'+tinyTable)).value;
+ assert.equal(tinyKnowledge.semantic_relations,undefined);
+ assert.equal(tinyKnowledge.version,'2','单批整理使表对象推进至版本2');
+ const tinyRelations=readRelations(tinyTable);
+ assert.equal(tinyRelations.length,1);
+ assert.equal(tinyRelations[0].predicate,'computes');
+ assert.equal(Number(tinyRelations[0].subject_version),1,'单批整理关系SQL subject_version保持冻结版本1');
+ assert.equal(tinyRelations[0].body.subject.version,'1','单批整理关系JSON subject.version保持冻结版本1');
+ const eventsEditPayload={operation_id:randomUUID(),expected_version:knowledge.version,entry_id:'description',value:'人工补充后的事件流表说明'};
+ const eventsEdited=(await h.request('/knowledge/'+eventsTable,eventsEditPayload,'alice','PATCH')).value;
+ assert.equal(Number(eventsEdited.version),Number(knowledge.version)+1,'人工编辑推进表对象版本');
+ assert.equal(eventsEdited.semantic_relations,undefined,'写回执必须省略内部字段semantic_relations');
+ const eventsEditedReplay=(await h.request('/knowledge/'+eventsTable,eventsEditPayload,'alice','PATCH')).value;
+ assert.equal(eventsEditedReplay.semantic_relations,undefined,'幂等重放回执必须省略内部字段semantic_relations');
+ assert.equal((await h.request('/knowledge/'+eventsTable)).value.semantic_relations,undefined,'编辑后详情必须省略内部字段semantic_relations');
+ const eventsRelationsAfterEdit=readRelations(eventsTable);
+ assert.equal(eventsRelationsAfterEdit.length,1);
+ assert.equal(Number(eventsRelationsAfterEdit[0].subject_version),Number(eventsLastBatchVersion),'人工编辑不得改写既有关系的SQL subject_version');
+ assert.equal(eventsRelationsAfterEdit[0].body.subject.version,eventsLastBatchVersion,'人工编辑不得改写既有关系的JSON subject.version');
+ checks.push('长正文来源分批整理到ready，陈述/关系/支持引用全部绑定来源修订并结算预算，HTTP省略semantic_relations且关系取证版本在人工编辑后保持不变');
 
  // 阶段二：分析在途进程中断，结果不确定按unknown终态，不换ID重发。
  await h.pauseWorker();

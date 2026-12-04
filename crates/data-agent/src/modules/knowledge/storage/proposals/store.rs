@@ -48,11 +48,35 @@ pub async fn proposals_in_tx(tx: &mut AppTx<'_>, ctx: &AccessContext) -> Result<
     let mut visible = Vec::with_capacity(rows.len());
     for row in &rows {
         let item = body(row);
-        let object = item["object_id"].as_str().unwrap_or("");
-        match check_read_access_in_tx(tx, ctx, object).await {
-            Ok(()) => visible.push(item),
-            Err(error) if error.code == "not_available" => {}
+        // 私人草稿仅核目标对象与证据对象的平台表读权，不核文档停用状态。
+        let object = item["object_id"]
+            .as_str()
+            .ok_or(Error::new("invalid_evidence"))?;
+        let mut readable = match check_read_access_in_tx(tx, ctx, object).await {
+            Ok(()) => true,
+            Err(error) if error.code == "not_available" => false,
             Err(error) => return Err(error),
+        };
+        if readable {
+            for ev in item["evidence"]
+                .as_array()
+                .ok_or(Error::new("invalid_evidence"))?
+            {
+                let ev_object = ev["object_id"]
+                    .as_str()
+                    .ok_or(Error::new("invalid_evidence"))?;
+                match check_read_access_in_tx(tx, ctx, ev_object).await {
+                    Ok(()) => {}
+                    Err(error) if error.code == "not_available" => {
+                        readable = false;
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        if readable {
+            visible.push(item);
         }
     }
     Ok(visible)

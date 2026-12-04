@@ -117,6 +117,13 @@ pub async fn catalog_context(ctx: &AccessContext) -> Result<AccessContext> {
     }
 }
 
+// 维护 HTTP 公开响应省略内部可选关系字段，存储与契约层仍保留该字段。
+pub(crate) fn omit_internal_http_fields(value: &mut Value) {
+    if let Some(object) = value.as_object_mut() {
+        object.remove("semantic_relations");
+    }
+}
+
 pub async fn list(
     pool: &MySqlPool,
     ctx: &AccessContext,
@@ -197,6 +204,7 @@ pub async fn list(
             object.remove("entries_total");
             object.remove("required_sources");
             object.remove("statement_dependencies");
+            object.remove("semantic_relations");
         }
         for entry in value["entries"].as_array_mut().into_iter().flatten() {
             if let Some(entry) = entry.as_object_mut() {
@@ -263,6 +271,7 @@ pub async fn read(
         }
     }
     v["maintenance"] = maintenance;
+    omit_internal_http_fields(&mut v);
     tx.commit().await?;
     Ok(v)
 }

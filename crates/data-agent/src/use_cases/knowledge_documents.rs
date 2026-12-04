@@ -102,6 +102,7 @@ async fn present(
             super::semantic_governance::decorate_in_tx(tx, ctx, part).await?;
         }
         can_edit &= part["maintenance"]["can_edit"] == true;
+        super::knowledge::omit_internal_http_fields(part);
     }
     let result = json!({"title":title,"body":body,"parts":parts,"can_edit":can_edit});
     contracts::validate("KnowledgeDocument", &result)?;

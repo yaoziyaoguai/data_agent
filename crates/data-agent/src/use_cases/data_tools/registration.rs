@@ -380,6 +380,27 @@ pub(super) async fn replay_receipt_in_tx(
             receipt["data"] = json!({"id":data["id"],"version":data["version"],"state":current["state"],"text_unavailable":true});
         }
     }
+    if name == "propose_semantic_change" && tool.state == "succeeded" {
+        let data = &receipt["data"];
+        let object = text(data, "object_id")?;
+        let map_stale = |error: Error| match error.code {
+            "not_available" | "forbidden" | "stale_knowledge" => Error::new("stale_context"),
+            _ => error,
+        };
+        // 提案回执重放允许普通版本修订，但撤表或文档停用必须按 stale_context 阻断正文回流。
+        knowledge::check_read_access_in_tx(tx, ctx, object)
+            .await
+            .map_err(map_stale)?;
+        if knowledge::enabled_head_in_tx(tx, object)
+            .await?
+            .is_none_or(|(space, _)| space != ctx.space_id)
+        {
+            return Err(Error::new("stale_context"));
+        }
+        super::super::knowledge::history_check_refs_in_tx(tx, ctx, &data["evidence"])
+            .await
+            .map_err(map_stale)?;
+    }
     Ok(receipt)
 }
 pub(super) fn can_replay_receipt(name: &str) -> bool {
