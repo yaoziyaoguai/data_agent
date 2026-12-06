@@ -1296,6 +1296,35 @@
 }
 ---
 
+## 真实 DeepSeek 全链路用户视角试用与性能/体验打磨（2026-12-06）
+
+在 `codex/deepseek-real-trial-polish` 分支（基线 `main @ 31f1d91`）使用真实 DeepSeek API（配合合成座舱语音 SQLite 平台、本机 MySQL、`lexical` 检索、`builtin` 记忆、关闭预填、真实 Chromium）完成两轮端到端用户视角试用与修复闭环。两轮合计实际消耗 `2.15` 元人民币（预算上限 `50` 元），本体工作留待下一版本；本机试用收据位于 `.local/trials/deepseek-ux-20261206/`（不纳入 Git）。
+
+1. **架构、契约与模型容量：**
+   - [endpoint.ts](../apps/agent/provider/endpoint.ts) 支持宿主 `HTTPS_PROXY`/`NO_PROXY`（通过 `undici.ProxyAgent`），同时保持公网地址 SSRF 校验、同源检查与 `redirect: "error"`。
+   - [schema.json](../packages/contracts/schema.json)、[model-profile.example.json](../infra/model-profile.example.json)、[model_configuration/store.rs](../crates/data-agent/src/modules/runtime/model_configuration/store.rs) 与 [cases.json](../tests/contracts/cases.json) 支持显式声明 `context_window` 与 `capability_source` 的 DeepSeek 1M 窗口（`1000000` 窗口 / `900000` 输入 / `65536` 输出 / `8 MiB` / `600s` 超时）启动预置，并在初始化时经 `capacity::plan` 校验可行性，同时完整保留无 `context_window` 旧配置的兼容边界；第二轮多轮连续分析对话（J2+J3+J5+J6）实现 `compactions: 0`，消除首轮 J5 在旧 64K/8K 输出下的 180s 压缩截断超时。
+   - [capacity.ts](../apps/agent/session/capacity.ts) 与 [deliver.ts](../apps/agent/session/deliver.ts) 将 Pi 包装的 `Summarization failed: ...` 映射为受控错误码（如 `model_output_limit`），避免 Bridge 返回 `500 unexpected_error` 引发 Worker 盲目重试。
+   - [resources.ts](../apps/agent/session/resources.ts) 约束正文不暴露 `metric-*`/`document-*`/`field-*` 内部对象 ID，并在简单/一句话问题上简洁直答（第二轮 J1 `rawKnowledgeIdLeak: false`，`Flash/off` 85 字直答）。
+2. **性能与数据链路：**
+   - [validate.ts](../packages/contracts/validate.ts) 改为共享根 Schema 按需懒编译缓存，Bridge 冷启动由 `> 25s` 超时降至 `~2.0–10.0s`；[Cargo.toml](../Cargo.toml) 为 `jsonschema`/`regex`/`regex-automata`/`serde_json` 开启 dev `opt-level = 3`，API 冷启动降至 `22.1–26.3s`（全栈就绪 `27.0–47.3s`）。
+   - [search_scope.rs](../crates/data-agent/src/search_scope.rs)、[catalog_search/store.rs](../crates/data-agent/src/modules/knowledge/storage/catalog_search/store.rs) 与 [retrieval/store.rs](../crates/data-agent/src/modules/retrieval/store.rs) 消除相关 `JSON_TABLE` 子查询与 O(N²) `SUBSTRING`，改为单次 `LOWER` 预滤 + Rust O(N) 滑窗评分，`GET /knowledge?q=` 由 `1.0–2.0s` 降至 `382–436ms`。
+   - [api.ts](../apps/web/src/shared/api.ts)、[KnowledgeReference.tsx](../apps/web/src/shared/KnowledgeReference.tsx)、[QueryExampleFields.tsx](../apps/web/src/features/knowledge/QueryExampleFields.tsx) 与 [StructureTablePicker.tsx](../apps/web/src/features/knowledge/StructureTablePicker.tsx) 增加在途 `readKnowledgeObject` Promise 合并（`.finally()` 即清，零过期缓存），打开 `syn_voice_turn` 字段语义的重复请求由 `50+` 次/`1004ms` 降至 `2` 次/`59ms`。
+   - [knowledge/store.rs](../crates/data-agent/src/modules/knowledge/store.rs)、[dependency_index/store.rs](../crates/data-agent/src/modules/knowledge/dependency_index/store.rs)、[references.rs](../crates/data-agent/src/use_cases/knowledge/references.rs) 与 [analysis_reports.rs](../crates/data-agent/src/use_cases/analysis_reports.rs) 对历史知识引用实施整份报告汇总去重与批量读权/启用态/依赖解析查询，`GET .../report` 由 `1651ms` 降至 `1174–1280ms`。
+   - [WorkspaceRole.tsx](../apps/web/src/shared/WorkspaceRole.tsx) 与 [SkillSelections.tsx](../apps/web/src/features/workbench/SkillSelections.tsx) 消除未登录 `/api/semantic-access` `401`（`unauthSemantic401Count: 0`）与空选 Skill 重复轮询。
+3. **界面与交互体验：**
+   - [ConversationFeed.tsx](../apps/web/src/features/workbench/ConversationFeed.tsx) 与 [Workbench.tsx](../apps/web/src/features/workbench/Workbench.tsx) 同时观测视口与内容区高度并在发新消息时恢复贴底跟随（J1/J2/J3/J5 全部 `distanceFromBottom: 0`，历史阅读锚点保持通过）。
+   - [AnalysisReport.tsx](../apps/web/src/features/workbench/AnalysisReport.tsx) 与 [analysis-report.css](../apps/web/src/features/workbench/analysis-report.css) 修复停靠右栏下短序列折线图硬编码 `640px` 造成的右侧标签裁切（1440px 右栏 3 点折线图零裁切，390px 零横向溢出）。
+   - [QueryResultsView.tsx](../apps/web/src/features/workbench/QueryResultsView.tsx) 允许无其他文本列时以低基数文本 `*_id`（如 `build_id`）作为图表分类轴，仍排除出度量列。
+   - [AssetsPage.tsx](../apps/web/src/features/assets/AssetsPage.tsx) 消除首次进入假空态闪现及确认保存草稿后残留旧「待核对的 Skill」行的闪烁。
+   - [knowledge-lineage.css](../apps/web/src/features/knowledge/knowledge-lineage.css)、[ModelConfigurationFields.tsx](../apps/web/src/features/models/ModelConfigurationFields.tsx) 与 [workspace-foundation.css](../apps/web/src/styles/workspace-foundation.css) 优化血缘下游列宽、补充 `deepseek-v4-pro` 1M 预填快捷项、补齐错误提示与空态文案。
+4. **验收与要求变更：**
+   - **[check-evidence-search-compact-capacity.mjs](../tests/mvp/check-evidence-search-compact-capacity.mjs)（第 108 行）**
+     - **原值：** MySQL 线缆探测器通过 `/\bWITH\s+query_terms\s+AS\b/i` 识别词法后备 SQL 扫描。
+     - **新值：** 改为匹配 `/\bWITH\s+entry_rows\s+AS\b/i`。
+     - **原因与独立依据：** 词法后备 SQL 消除相关 `JSON_TABLE` 子查询后起始 CTE 变更为 `WITH entry_rows AS`，仅同步线缆探测器的 SQL 识别正则。
+     - **影响范围：** 全部 24 个规范窗口位置、顺序、5000B 分页、短游标及双 SQL owner 各扫一次断言保持不变，在 `sql-fallback` 与 `sql-unconfigured` 模式下均通过。
+5. **验证范围与剩余边界：** 已通过 `make verify-code`、`make verify-contracts`（709/709 双端通过）、`make verify-delivery`（16/16）、`make verify-architecture`（含 MySQL `--locking`）、`search_scope`（7/7）、`search_continuation`（18/18）、`test_development.py`（23/23）、运行时容量/压缩/provider 检查、合同 2 检索与压缩容量、模型配置、浏览器角色/体验/阅读位置/分析报告（18/18）/语义治理与撤权回执安全回归（`check-revocation-receipt-authority.mjs` 6/6，30 次本地协议调用，0 页错），以及第二轮真实 DeepSeek J1–J8 全流程与截图核验。真实试用仍基于本地合成座舱 SQLite 平台、词法检索与内置记忆（未接入真实生产数仓与外部向量/记忆服务）；完整 `I3-SEMANTIC-DOGFOOD` 因历史两份评分原始文件仍缺，继续保持 `active`。
+
 ## 本体引入前的版本收尾与免费核验闭环（2026-12-03 至 12-04）
 
 在主工作树 `codex/trial-readiness-closeout` 分支（基线 `a662002`，含下节上一轮已独审通过的停用文档权限修复）按合议稿（`.local/checks/pre-ontology-closeout-20261203-w79nnrci/agreed-plan.md`）完成本体引入前的免费核验与防御性修复。全过程严格单活动执行窗口、零付费模型或 embedding 请求、不邀请同事试用，本体建模留到下一版本。

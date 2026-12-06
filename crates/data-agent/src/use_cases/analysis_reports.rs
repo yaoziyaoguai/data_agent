@@ -127,14 +127,7 @@ pub(super) async fn check_report_history_in_tx(
     cid: &str,
     report: &Value,
 ) -> Result<()> {
-    async fn history_refs_in_tx(
-        tx: &mut AppTx<'_>,
-        ctx: &AccessContext,
-        refs: &Value,
-    ) -> Result<()> {
-        // 存档版本读取容忍版本漂移；对象撤下或上游被撤仍按限制类拒绝。
-        super::knowledge::history_check_refs_in_tx(tx, ctx, refs).await
-    }
+    let mut all_refs = Vec::new();
     for item in report["evidence"]
         .as_array()
         .ok_or(Error::new("invalid_evidence"))?
@@ -159,13 +152,31 @@ pub(super) async fn check_report_history_in_tx(
         if conditions != item["conditions"] {
             return Err(Error::new("invalid_evidence"));
         }
-        history_refs_in_tx(tx, ctx, &conditions["knowledge_refs"]).await?;
-        history_refs_in_tx(tx, ctx, &item["validated_sources"]["knowledge_refs"]).await?;
+        all_refs.extend(
+            conditions["knowledge_refs"]
+                .as_array()
+                .ok_or(Error::new("invalid_input"))?
+                .iter()
+                .cloned(),
+        );
+        all_refs.extend(
+            item["validated_sources"]["knowledge_refs"]
+                .as_array()
+                .ok_or(Error::new("invalid_input"))?
+                .iter()
+                .cloned(),
+        );
         for finding in item["findings"]
             .as_array()
             .ok_or(Error::new("invalid_evidence"))?
         {
-            history_refs_in_tx(tx, ctx, &finding["knowledge_refs"]).await?;
+            all_refs.extend(
+                finding["knowledge_refs"]
+                    .as_array()
+                    .ok_or(Error::new("invalid_input"))?
+                    .iter()
+                    .cloned(),
+            );
         }
         for dependency in item["validated_sources"]["result_dependencies"]
             .as_array()
@@ -175,6 +186,8 @@ pub(super) async fn check_report_history_in_tx(
             super::analysis_evidence::assert_query(&query, cid, reference, dependency)?;
         }
     }
+    // 汇总整份报告的知识引用后单批核验，去重同对象与共享来源查询。
+    super::knowledge::history_check_refs_in_tx(tx, ctx, &Value::Array(all_refs)).await?;
     Ok(())
 }
 

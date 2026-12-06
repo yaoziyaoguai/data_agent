@@ -4,11 +4,13 @@ import type { QueryResults } from "../../../../../packages/contracts/generated/b
 import { isResultIdentifier, QueryColumnStatistics, QueryCsvDownload, QueryResultTable } from "./QueryResultTable.tsx";
 const columnLabel = (column: QueryResults["columns"][number]) => column.display_label ?? column.name;
 
-// 只以返回的列类型构建候选；编号不作数值指标，单位和业务含义不从数值猜测。
+// 只以返回的列类型构建候选；编号不作数值指标；若无常规分类列，允许文本型分组键（如 build_id）作图表分类。
 export function chartColumns(result: QueryResults) {
   const rows = result.rows.slice(0, 10);
-  const dimensions = result.columns.flatMap((column, index) =>
-    ["text", "string", "date", "datetime", "timestamp"].includes(column.type) && !isResultIdentifier(column.name) && rows.some(row => row[index] !== null) ? [index] : []);
+  const textColumns = result.columns.flatMap((column, index) =>
+    ["text", "string", "date", "datetime", "timestamp"].includes(column.type) && rows.some(row => row[index] !== null) ? [index] : []);
+  const primaryDimensions = textColumns.filter(index => !isResultIdentifier(result.columns[index].name));
+  const dimensions = primaryDimensions.length > 0 ? primaryDimensions : textColumns;
   const measures = result.columns.flatMap((column, index) => {
     const values = rows.map(row => row[index]).filter(value => value !== null);
     return ["integer", "number"].includes(column.type) && !isResultIdentifier(column.name) && values.length > 0 && values.every(value => value.trim() !== "" && Number.isFinite(Number(value)) && Math.abs(Number(value)) <= Number.MAX_SAFE_INTEGER) ? [index] : [];

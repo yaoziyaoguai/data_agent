@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import type { KnowledgeObject } from "../../../../../packages/contracts/generated/boundary.ts";
-import { api } from "../../shared/api.ts";
+import { api, readKnowledgeObject } from "../../shared/api.ts";
 import { knowledgeSourceLabel } from "../../shared/knowledge-labels.ts";
 import { reference, type TableReference } from "./semantic-structure-draft.ts";
 
@@ -28,10 +28,7 @@ export function TablePicker({
     setSelected(null);
     setError("");
     if (value)
-      void api(
-        "KnowledgeObject",
-        "/knowledge/" + encodeURIComponent(value.object_id),
-      )
+      void readKnowledgeObject(value.object_id)
         .then((object) => {
           if (live) setSelected(object);
         })

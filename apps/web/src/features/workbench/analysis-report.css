@@ -40,7 +40,7 @@
 .report-bar-track > b.negative { background: #ad5f64; }
 .report-bar-zero { position: absolute; top: 0; width: 1px; height: 18px; background: #8091a9; }
 .report-trend-scroll { padding: 16px 0 12px; }
-.report-trend { display: block; width: 100%; height: 180px; }
+.report-trend { display: block; width: 100%; height: auto; max-height: 200px; }
 .report-trend-line { fill: none; stroke: #5079b9; stroke-width: 2; }
 .report-trend-point { fill: #5079b9; }
 .report-trend-zero { stroke: #aebdce; stroke-width: 1; }

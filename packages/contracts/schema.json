@@ -2031,26 +2031,6 @@
                 "type": "string",
                 "pattern": "^(2026-10-04-peak-usd|2026-10-05-pro-peak-usd)$"
               },
-              "input_limit": {
-                "type": "integer",
-                "enum": [
-                  4096,
-                  16384,
-                  32768,
-                  65536
-                ]
-              },
-              "output_limit": {
-                "type": "integer",
-                "enum": [
-                  1024,
-                  2048,
-                  4096,
-                  8192,
-                  16384,
-                  32768
-                ]
-              },
               "trial_call_limit": {
                 "type": "integer",
                 "minimum": 1,
@@ -2072,11 +2052,6 @@
                   "data"
                 ]
               },
-              "payload_bytes_limit": {
-                "type": "integer",
-                "minimum": 2048,
-                "maximum": 131072
-              },
               "thinking_level": {
                 "type": "string",
                 "enum": [
@@ -2097,6 +2072,54 @@
               }
             },
             "allOf": [
+              {
+                "if": {
+                  "required": [
+                    "context_window"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "toolset": {
+                      "const": "data"
+                    }
+                  },
+                  "required": [
+                    "toolset",
+                    "payload_bytes_limit",
+                    "capability_source"
+                  ]
+                },
+                "else": {
+                  "properties": {
+                    "input_limit": {
+                      "type": "integer",
+                      "enum": [
+                        4096,
+                        16384,
+                        32768,
+                        65536
+                      ]
+                    },
+                    "output_limit": {
+                      "type": "integer",
+                      "enum": [
+                        1024,
+                        2048,
+                        4096,
+                        8192,
+                        16384,
+                        32768
+                      ]
+                    },
+                    "payload_bytes_limit": {
+                      "type": "integer",
+                      "minimum": 2048,
+                      "maximum": 131072
+                    }
+                  }
+                }
+              },
               {
                 "if": {
                   "properties": {

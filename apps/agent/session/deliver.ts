@@ -41,7 +41,7 @@ import { decodeContract } from "../../../packages/contracts/validate.ts";
 import { outputStream } from "./output-stream.ts";
 import { renderedStream } from "./render.ts";
 import { estimateFixedContextTokens, estimateRequestBytes } from "./request-size.ts";
-import { sessionCapacity, toolResponseCapacity } from "./capacity.ts";
+import { SAFE_MODEL_ERROR_CODES, classifyCompactionError, sessionCapacity, toolResponseCapacity } from "./capacity.ts";
 import { taskProjection } from "./task-projection.ts";
 import {
   type CapacityPlan,
@@ -578,9 +578,9 @@ export async function deliver(
           await session.compact();
         } catch (error) {
           capacity?.check();
-          // Pi未公开canCompact；这两个无摘要可做的结果交给最终载荷检查，其余失败照常传播。
+          // Pi未公开canCompact；这两个无摘要可做的结果交给最终载荷检查，其余失败按受控分类传播。
           if (!(error instanceof Error) || !["Already compacted", "Nothing to compact (session too small)"].includes(error.message))
-            throw error;
+            throw classifyCompactionError(error);
         }
       }
       if (legacyKeepRecentTokens !== undefined)
@@ -610,8 +610,7 @@ export async function deliver(
         final?.role === "assistant" &&
         (final.stopReason === "error" || final.stopReason === "aborted")
       ) {
-        const safeCodes = new Set(["model_timeout", "model_auth_failed", "model_rate_limited", "model_service_unavailable", "model_network_error", "model_quota_exhausted", "model_retry_exhausted", "model_request_failed", "model_budget_exhausted", "model_usage_unknown", "model_usage_invalid", "model_input_limit", "model_output_limit", "model_limits_exceeded", "model_finalize_unconfirmed", "model_unavailable", "stale_context", "request_too_large: model_input_limit", "run_cancelled"]);
-        const code = safeCodes.has(final.errorMessage ?? "") ? final.errorMessage : "model_run_failed";
+        const code = SAFE_MODEL_ERROR_CODES.has(final.errorMessage ?? "") ? final.errorMessage : "model_run_failed";
         throw Object.assign(new Error("model_run_failed"), { code });
       }
       if (signal.aborted) throw new Error("run_cancelled");

@@ -105,7 +105,7 @@ const sqlProxy = sqlMode ? net.createServer(socket => {
       }
     };
   };
-  const classify = sql => !/\bWITH\s+query_terms\s+AS\b/i.test(sql) ? null
+  const classify = sql => !/\bWITH\s+entry_rows\s+AS\b/i.test(sql) ? null
     : sql.includes('FROM knowledge_objects AS k FORCE INDEX') ? 'knowledge'
     : sql.includes('FROM retrieval_documents AS r FORCE INDEX') ? 'retrieval' : null;
   const statements = new Map();

@@ -1,6 +1,5 @@
 use crate::{persistence::AppTx, types::Result};
 use serde_json::Value;
-use sqlx::Row;
 pub async fn index_in_tx(tx: &mut AppTx<'_>, space: &str, object: &Value) -> Result<()> {
     sqlx::query("INSERT INTO retrieval_documents(object_id,space_id,version,body) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE body=IF(version<=VALUES(version),VALUES(body),body),version=GREATEST(version,VALUES(version)),indexed_at=UTC_TIMESTAMP(3)")
         .bind(object["id"].as_str()).bind(space).bind(crate::types::epoch(object["version"].as_str().unwrap_or("0"))?).bind(sqlx::types::Json(object)).execute(tx.connection()).await?;
@@ -26,19 +25,8 @@ pub async fn content_candidates_scoped_in_tx(
     if quota == 0 || terms.is_empty() || allowed.is_some_and(|ids| ids.is_empty()) {
         return Ok(vec![]);
     }
-    let score_base = scoring_terms.len() as i64 + 1;
     let mut sql = sqlx::QueryBuilder::<sqlx::MySql>::new(
-        "WITH query_terms AS (SELECT JSON_UNQUOTE(q.term) AS term FROM JSON_TABLE(",
-    );
-    sql.push_bind(sqlx::types::Json(
-        terms.iter().take(24).collect::<Vec<_>>(),
-    ))
-    .push(",'$[*]' COLUMNS(term JSON PATH '$')) AS q), \
-         scoring_terms AS (SELECT JSON_UNQUOTE(q.term) AS term FROM JSON_TABLE(")
-    .push_bind(sqlx::types::Json(scoring_terms))
-    .push(
-        ",'$[*]' COLUMNS(term JSON PATH '$')) AS q), \
-         entry_rows AS (SELECT r.object_id AS id,r.version, \
+        "WITH entry_rows AS (SELECT r.object_id AS id,r.version, \
          CASE WHEN JSON_TYPE(JSON_EXTRACT(r.body,'$.name'))='STRING' \
               THEN JSON_UNQUOTE(JSON_EXTRACT(r.body,'$.name')) ELSE '' END AS name, \
          CASE WHEN JSON_TYPE(JSON_EXTRACT(r.body,'$.kind'))='STRING' \
@@ -60,9 +48,9 @@ pub async fn content_candidates_scoped_in_tx(
          FROM retrieval_documents AS r FORCE INDEX(PRIMARY), \
          JSON_TABLE(r.body,'$.entries[*]' COLUMNS(e JSON PATH '$')) AS j \
          WHERE r.space_id=",
-    )
-    .push_bind(space)
-    .push(" AND JSON_UNQUOTE(JSON_EXTRACT(r.body,'$.state'))='enabled'");
+    );
+    sql.push_bind(space)
+        .push(" AND JSON_UNQUOTE(JSON_EXTRACT(r.body,'$.state'))='enabled'");
     if let Some(ids) = allowed {
         sql.push(" AND r.object_id IN (");
         let mut keys = sql.separated(",");
@@ -85,7 +73,13 @@ pub async fn content_candidates_scoped_in_tx(
              IF(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(s.value,'$.scope_text')),'')='', '', \
                CONCAT(CHAR(10 USING utf8mb4),JSON_UNQUOTE(JSON_EXTRACT(s.value,'$.scope_text'))))) AS statement_text \
            FROM entry_rows,JSON_TABLE(CAST(COALESCE(statements,JSON_ARRAY()) AS JSON),'$[*]' \
-             COLUMNS(i FOR ORDINALITY,value JSON PATH '$')) s), \
+             COLUMNS(i FOR ORDINALITY,value JSON PATH '$')) s",
+    );
+    if !include_document_statements {
+        sql.push(" WHERE entry_rows.kind<>'document'");
+    }
+    sql.push(
+        "), \
          mapped_statements AS (SELECT statement_rows.*, \
            COALESCE(SUM(CHAR_LENGTH(statement_text)+2) OVER \
              (PARTITION BY id,entry_id,path ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0) AS base, \
@@ -100,89 +94,28 @@ pub async fn content_candidates_scoped_in_tx(
            UNION ALL SELECT s.id,s.version,s.name,s.kind,s.entry_id,s.path,s.statement_id,s.label,s.is_query_example,s.question,s.parameters, \
              s.statement_text,IF(s.kind='document',0,s.base) AS entry_offset FROM mapped_statements s \
            JOIN mapping m ON m.id=s.id AND m.entry_id=s.entry_id AND m.path=s.path \
-           WHERE s.kind='document' OR m.aligned=TRUE), \
-         windows AS (SELECT id,version,name,kind,entry_id,path,statement_id,label,is_query_example,question,parameters, \
-         CAST((n.i-1)*",
-    )
-    .push(crate::types::KNOWLEDGE_STRIDE)
-    .push("+entry_offset AS UNSIGNED) AS char_offset,CAST((n.i-1)*")
-    .push(crate::types::KNOWLEDGE_STRIDE)
-    .push(" AS UNSIGNED) AS statement_offset,CAST(LEAST(")
-    .push(crate::types::KNOWLEDGE_WINDOW)
-    .push(",CHAR_LENGTH(text)-(n.i-1)*")
-    .push(crate::types::KNOWLEDGE_STRIDE)
-    .push(") AS UNSIGNED) AS char_length,SUBSTRING(text,(n.i-1)*")
-    .push(crate::types::KNOWLEDGE_STRIDE)
-    .push("+1,")
-    .push(crate::types::KNOWLEDGE_WINDOW)
-    .push(") AS snippet FROM entries,JSON_TABLE(CONCAT('[',REPEAT('0,',GREATEST(CEIL(CHAR_LENGTH(text)/")
-    .push(crate::types::KNOWLEDGE_STRIDE)
-    .push(")-1,0)),'0]'),'$[*]' COLUMNS(i FOR ORDINALITY)) AS n WHERE CHAR_LENGTH(text)>0), \
-           scored AS (SELECT id,version,kind,entry_id,path,statement_id,char_offset,statement_offset,char_length, \
-           CAST(INSTR(LOWER(name),")
-    .push_bind(query.to_lowercase())
-    .push(")>0 AS SIGNED) AS name_hit, \
-           CAST((SELECT COUNT(*) FROM scoring_terms AS q WHERE INSTR(LOWER(name),q.term)>0) AS SIGNED) AS name_term_hits, \
-           CAST((SELECT COUNT(*) FROM scoring_terms AS q WHERE \
-             INSTR(LOWER(CONCAT(name,' ',kind,' ', \
-               IF(is_query_example,CONCAT('适用问题：',question,'；参数：'),''),' ',label,'：',snippet)),q.term)>0 \
-             OR (is_query_example AND (SELECT COUNT(*) FROM \
-               JSON_TABLE(CAST(parameters AS JSON),'$[*]' COLUMNS(p JSON PATH '$')) AS params WHERE \
-               INSTR(LOWER(CONCAT( \
-                 CASE WHEN JSON_TYPE(JSON_EXTRACT(params.p,'$.name'))='STRING' THEN JSON_UNQUOTE(JSON_EXTRACT(params.p,'$.name')) ELSE '' END,' ', \
-                 CASE WHEN JSON_TYPE(JSON_EXTRACT(params.p,'$.type'))='STRING' THEN JSON_UNQUOTE(JSON_EXTRACT(params.p,'$.type')) ELSE '' END,' ', \
-                 CASE WHEN JSON_TYPE(JSON_EXTRACT(params.p,'$.description'))='STRING' THEN JSON_UNQUOTE(JSON_EXTRACT(params.p,'$.description')) ELSE '' END)),q.term)>0)>0)) \
-             AS SIGNED) AS term_hits, \
-           EXISTS(SELECT 1 FROM query_terms AS q WHERE \
-             INSTR(LOWER(CONCAT(name,' ',kind,' ', \
-               IF(is_query_example,CONCAT('适用问题：',question,'；参数：'),''),' ',label,'：',snippet)),q.term)>0 \
-             OR (is_query_example AND EXISTS(SELECT 1 FROM \
-               JSON_TABLE(CAST(parameters AS JSON),'$[*]' COLUMNS(p JSON PATH '$')) AS params WHERE \
-               INSTR(LOWER(CONCAT( \
-                 CASE WHEN JSON_TYPE(JSON_EXTRACT(params.p,'$.name'))='STRING' THEN JSON_UNQUOTE(JSON_EXTRACT(params.p,'$.name')) ELSE '' END,' ', \
-                 CASE WHEN JSON_TYPE(JSON_EXTRACT(params.p,'$.type'))='STRING' THEN JSON_UNQUOTE(JSON_EXTRACT(params.p,'$.type')) ELSE '' END,' ', \
-                 CASE WHEN JSON_TYPE(JSON_EXTRACT(params.p,'$.description'))='STRING' THEN JSON_UNQUOTE(JSON_EXTRACT(params.p,'$.description')) ELSE '' END)),q.term)>0))) \
-             AS candidate_hit FROM windows) \
-           SELECT id,version,kind,entry_id,path,statement_id,char_offset,statement_offset,char_length,name_hit,name_term_hits,term_hits \
-           FROM scored WHERE (name_hit>0 OR candidate_hit) AND (kind<>'document' OR ")
-    .push(if include_document_statements { "TRUE" } else { "statement_id IS NULL" })
-    .push(") ORDER BY name_hit DESC,name_term_hits DESC,term_hits DESC,id,entry_id,path,statement_id,char_offset LIMIT ")
-    .push_bind(quota as u64)
-    .push(" OFFSET ")
-    .push_bind(consumed as u64);
+           WHERE s.kind='document' OR m.aligned=TRUE)",
+    );
+    crate::search_scope::push_lexical_entry_select(
+        &mut sql,
+        query,
+        terms,
+        include_document_statements,
+    );
     let rows = sql.build().fetch_all(tx.connection()).await?;
-    rows.into_iter()
-        .map(|row| {
-            let id: String = row.try_get("id")?;
-            let version = row.try_get::<u64, _>("version")?.to_string();
-            let entry = serde_json::json!({
-                "entry_id":row.try_get::<Option<sqlx::types::Json<Value>>, _>("entry_id")?.map(|value|value.0),
-                "path":row.try_get::<Option<sqlx::types::Json<Value>>, _>("path")?.map(|value|value.0),
-                "statement_id":row.try_get::<Option<sqlx::types::Json<Value>>, _>("statement_id")?.map(|value|value.0),
-            });
-            let offset = row.try_get::<u64, _>("char_offset")? as usize;
-            let record = crate::types::knowledge_record_id(
-                space,
-                &serde_json::json!({"id":id,"version":version}),
-                &entry,
-                offset,
-            );
-            let name_hit = row.try_get::<i64, _>("name_hit")? > 0;
-            let name_term_hits: i64 = row.try_get("name_term_hits")?;
-            let term_hits: i64 = row.try_get("term_hits")?;
-            // 与另一SQL owner沿相同完整问句计分，跨来源只取最高值，不追加通道票。
-            let score = i64::from(name_hit) * score_base * score_base
-                + name_term_hits * score_base + term_hits;
-            Ok(serde_json::json!({
-                "id":id,"version":version,"kind":row.try_get::<String, _>("kind")?,"record_id":record,
-                "projection_version":crate::types::KNOWLEDGE_PROJECTION,"channel":"lexical",
-                "name_hit":name_hit,"name_term_hits":name_term_hits,"term_hits":term_hits,
-                "matches":[{"fragment_id":record,"entry_id":entry["entry_id"],"path":entry["path"],
-                    "statement_id":entry["statement_id"],"statement_offset":row.try_get::<u64, _>("statement_offset")?,"offset":offset,
-                    "length":row.try_get::<u64, _>("char_length")?,"content_hash":null,"score":score}],
-            }))
-        })
-        .collect()
+    let entries = rows
+        .iter()
+        .map(crate::search_scope::decode_lexical_entry_row)
+        .collect::<Result<Vec<_>>>()?;
+    Ok(crate::search_scope::score_lexical_entry_windows(
+        space,
+        query,
+        terms,
+        scoring_terms,
+        entries,
+        quota,
+        consumed,
+    ))
 }
 
 // 原文来源在实际集合上的投影进度：按批推进applied_position，完成置complete。

@@ -129,64 +129,71 @@ pub async fn history_check_refs_in_tx(
     ctx: &AccessContext,
     refs: &Value,
 ) -> Result<()> {
-    let mut roots = Vec::new();
-    for reference in refs.as_array().ok_or(Error::new("invalid_input"))? {
+    let items = refs.as_array().ok_or(Error::new("invalid_input"))?;
+    if items.is_empty() {
+        return Ok(());
+    }
+    let mut ids = Vec::new();
+    let mut selections = Vec::new();
+    let mut seen_selections = std::collections::HashSet::new();
+    for reference in items {
         let id = reference["object_id"]
             .as_str()
             .ok_or(Error::new("invalid_input"))?;
-        knowledge::check_read_access_in_tx(tx, ctx, id).await?;
         let version = crate::types::epoch(
             reference["version"]
                 .as_str()
                 .ok_or(Error::new("invalid_input"))?,
         )?;
-        if knowledge::enabled_head_in_tx(tx, id)
-            .await?
-            .is_none_or(|(space, _)| space != ctx.space_id)
-        {
-            return Err(Error::new("not_available"));
-        }
+        ids.push(id.to_owned());
         let selection = knowledge::dependency_index::DependencySelection {
             object_id: id.to_owned(),
             version,
             path: reference["path"].as_str().unwrap_or("").to_owned(),
         };
-        // 原修订无旧正文可解析时保守核整对象，不能把缺定位等同于来源撤回。
-        roots.push(
-            knowledge::dependency_index::resolve_selection_in_tx(tx, &selection)
-                .await?
-                .unwrap_or(knowledge::dependency_index::DependencySelection {
-                    path: String::new(),
-                    ..selection
-                }),
-        );
+        if seen_selections.insert(selection.clone()) {
+            selections.push(selection);
+        }
     }
-    for root in knowledge::dependency_index::selected_contribution_roots_in_tx(tx, &roots).await? {
-        if !root.unknown.is_empty() {
-            // legacy回退（Fix N）：无索引行的存档按正文递归核验，与游走路径同
-            // 口径——版本漂移容忍，撤下/删除/无头行拒绝。
-            if !legacy_history_available_in_tx(tx, ctx, &root.unknown).await? {
-                return Err(Error::new("not_available"));
+    knowledge::check_enabled_readable_ids_in_tx(tx, ctx, &ids).await?;
+    let roots = knowledge::dependency_index::resolve_selections_in_tx(tx, &selections).await?;
+    let mut document_ids = Vec::new();
+    let mut platform_ids = Vec::new();
+    let mut seen_sources = std::collections::HashSet::new();
+    let mut unknown = Vec::new();
+    for chunk in roots.chunks(200) {
+        for root in
+            knowledge::dependency_index::selected_contribution_roots_in_tx(tx, chunk).await?
+        {
+            if !root.unknown.is_empty() {
+                unknown.extend(root.unknown);
+            }
+            for (kind, id) in root.sources {
+                if !seen_sources.insert((kind.clone(), id.clone())) {
+                    continue;
+                }
+                if kind == "document" {
+                    document_ids.push(id);
+                } else {
+                    platform_ids.push(id);
+                }
             }
         }
-        for (kind, id) in root.sources {
-            if kind == "document" {
-                if knowledge::enabled_head_in_tx(tx, &id)
-                    .await?
-                    .is_none_or(|(space, _)| space != ctx.space_id)
-                {
-                    return Err(Error::new("not_available"));
-                }
-            } else if !crate::modules::ingestion::source_versions_in_tx(
-                tx,
-                &ctx.space_id,
-                std::slice::from_ref(&id),
-            )
-            .await?
-            .contains_key(&id)
-            {
-                return Err(Error::new("not_available"));
-            }
+    }
+    if !unknown.is_empty() && !legacy_history_available_in_tx(tx, ctx, &unknown).await? {
+        // legacy回退（Fix N）：无索引行的存档按正文递归核验，与游走路径同
+        // 口径——版本漂移容忍，撤下/删除/无头行拒绝。
+        return Err(Error::new("not_available"));
+    }
+    if !document_ids.is_empty() {
+        knowledge::check_enabled_in_space_in_tx(tx, &ctx.space_id, &document_ids).await?;
+    }
+    if !platform_ids.is_empty() {
+        let existing =
+            crate::modules::ingestion::source_versions_in_tx(tx, &ctx.space_id, &platform_ids)
+                .await?;
+        if platform_ids.iter().any(|id| !existing.contains_key(id)) {
+            return Err(Error::new("not_available"));
         }
     }
     Ok(())

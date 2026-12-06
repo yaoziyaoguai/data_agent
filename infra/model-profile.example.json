@@ -6,10 +6,13 @@
     "trial_id": "local-data-agent",
     "price_version": "2026-10-04-peak-usd",
     "budget_mode": "request",
-    "input_limit": 65536,
-    "output_limit": 8192,
+    "context_window": 1000000,
+    "input_limit": 900000,
+    "output_limit": 65536,
     "toolset": "data",
-    "payload_bytes_limit": 131072,
+    "payload_bytes_limit": 8388608,
+    "request_timeout_ms": 600000,
+    "capability_source": "admin_declared",
     "thinking_level": "off"
   }
 }

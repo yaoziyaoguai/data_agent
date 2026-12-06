@@ -153,6 +153,76 @@ pub async fn check_read_access_in_tx(
         .map(|_| ())
 }
 
+// 批量核对对象在本空间处于启用态且满足当前表读权，避免报告/Skill 历史展示逐条往返查询。
+pub async fn check_enabled_readable_ids_in_tx(
+    tx: &mut AppTx<'_>,
+    ctx: &AccessContext,
+    ids: &[String],
+) -> Result<()> {
+    let mut unique = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for id in ids {
+        if seen.insert(id.as_str()) {
+            unique.push(id.as_str());
+        }
+    }
+    for chunk in unique.chunks(200) {
+        let mut sql = sqlx::QueryBuilder::<sqlx::MySql>::new(
+            "SELECT k.id FROM knowledge_objects k WHERE k.space_id=",
+        );
+        sql.push_bind(&ctx.space_id)
+            .push(" AND k.state='enabled' AND k.id IN (");
+        let mut list = sql.separated(",");
+        for id in chunk {
+            list.push_bind(*id);
+        }
+        sql.push(")");
+        push_table_access(&mut sql, ctx);
+        let found = sql
+            .build_query_scalar::<String>()
+            .fetch_all(tx.connection())
+            .await?;
+        if found.len() != chunk.len() {
+            return Err(Error::new("not_available"));
+        }
+    }
+    Ok(())
+}
+
+pub async fn check_enabled_in_space_in_tx(
+    tx: &mut AppTx<'_>,
+    space: &str,
+    ids: &[String],
+) -> Result<()> {
+    let mut unique = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for id in ids {
+        if seen.insert(id.as_str()) {
+            unique.push(id.as_str());
+        }
+    }
+    for chunk in unique.chunks(200) {
+        let mut sql = sqlx::QueryBuilder::<sqlx::MySql>::new(
+            "SELECT id FROM knowledge_objects WHERE space_id=",
+        );
+        sql.push_bind(space)
+            .push(" AND state='enabled' AND id IN (");
+        let mut list = sql.separated(",");
+        for id in chunk {
+            list.push_bind(*id);
+        }
+        sql.push(")");
+        let found = sql
+            .build_query_scalar::<String>()
+            .fetch_all(tx.connection())
+            .await?;
+        if found.len() != chunk.len() {
+            return Err(Error::new("not_available"));
+        }
+    }
+    Ok(())
+}
+
 fn body(row: &sqlx::mysql::MySqlRow) -> Value {
     let mut value = row.get::<sqlx::types::Json<Value>, _>("body").0;
     super::structure::project_object(&mut value);

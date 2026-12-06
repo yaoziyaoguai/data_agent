@@ -31,6 +31,10 @@ export function useWorkspaceRoleState(user: string): RoleState {
     failed: false,
   });
   useEffect(() => {
+    if (!user) {
+      setState({ user: "", role: null, failed: false });
+      return;
+    }
     let active = true;
     let request = 0;
     setState({ user, role: null, failed: false });

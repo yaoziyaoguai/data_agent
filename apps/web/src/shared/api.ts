@@ -52,3 +52,16 @@ export async function api<N extends keyof ContractTypes>(
   }
   return decodeContract<ContractTypes[N]>(schema, value);
 }
+
+// 仅合并同一时刻在途的重复知识对象读取；请求一结束即移出，不缓存旧权限或旧版本。
+const inflightKnowledgeReads = new Map<string, Promise<ContractTypes["KnowledgeObject"]>>();
+
+export function readKnowledgeObject(id: string): Promise<ContractTypes["KnowledgeObject"]> {
+  const existing = inflightKnowledgeReads.get(id);
+  if (existing) return existing;
+  const request = api("KnowledgeObject", "/knowledge/" + encodeURIComponent(id)).finally(() => {
+    inflightKnowledgeReads.delete(id);
+  });
+  inflightKnowledgeReads.set(id, request);
+  return request;
+}

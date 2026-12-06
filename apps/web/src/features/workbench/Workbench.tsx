@@ -39,12 +39,20 @@ const runFailureReason = (code: unknown): string => ({
   provider_configuration_invalid: "模型或思考档位配置与供应商协议不匹配。",
   model_input_limit: "请求内容超过模型的输入或请求体字节上限（可在模型配置中调大请求体 MiB）。",
   request_too_large: "请求内容超过模型的输入或请求体字节上限（可在模型配置中调大请求体 MiB）。",
-  model_output_limit: "模型输出超过配置的最大输出上限。",
+  "request_too_large: model_input_limit": "请求内容超过模型的输入或请求体字节上限（可在模型配置中调大请求体 MiB）。",
+  model_output_limit: "模型输出超过配置的最大输出上限，可在模型配置中调大最大输出 tokens。",
   model_limits_exceeded: "模型调用超出配置的输入或输出上限。",
-  model_timeout: "模型响应超时。",
+  model_timeout: "模型响应超时，请稍后重试或调大超时配置。",
+  model_network_error: "无法连接模型服务（网络或代理异常），请检查网络后重试。",
+  model_service_unavailable: "模型服务暂时不可用，请稍后重试。",
   model_rate_limited: "模型请求触发限流，请稍后重试。",
+  model_request_failed: "模型请求被供应商拒绝，请检查模型配置后重试。",
+  model_usage_unknown: "模型未返回有效用量回执，本次调用未确认完成。",
+  model_usage_invalid: "模型返回的用量数据无效，本次调用未确认完成。",
+  model_finalize_unconfirmed: "本次回答未能确认定稿，请重试。",
   retry_exhausted: "模型服务连续临时失败，请稍后重试。",
   model_retry_exhausted: "模型服务连续临时失败，请稍后重试。",
+  model_run_failed: "模型执行未能完成，请重试。",
   stale_context: "对话引用的表权限、知识或资产状态已变化。",
   source_unavailable: "平台权限或来源服务暂时不可达，请稍后重试。",
 } as Record<string, string>)[String(code ?? "")] ?? "";
@@ -454,7 +462,7 @@ export function Workbench({
     <>
       <div className="history-label">最近对话</div>
       <nav className="history-nav" aria-label="会话历史">
-        {recentHistory.slice(0, 12).map((item, index) => (
+        {recentHistory.length ? recentHistory.slice(0, 12).map((item, index) => (
           <button
             key={item.id}
             aria-current={cid === item.id ? "true" : undefined}
@@ -463,14 +471,13 @@ export function Workbench({
             <span title={item.title}>{conversationTitle(item.title) || "会话 " + (recentHistory.length - index)}</span>
             {item.created_at && <small><time dateTime={item.created_at}>创建于 {creationTime(item.created_at)}</time></small>}
           </button>
-        ))}
+        )) : (
+          <p className="quiet history-empty">从第一个问题开始，记录会保存在这里。</p>
+        )}
       </nav>
       <button className="history-all" onClick={() => setShowHistory(true)}>
         查看全部会话 ↗
       </button>
-      {!recentHistory.length && (
-        <p className="quiet">从第一个问题开始，记录会保存在这里。</p>
-      )}
     </>
   );
   const resolvedTitle = useMemo(() => {
@@ -487,6 +494,8 @@ export function Workbench({
   }, [cid, resolvedTitle, onContextChange]);
   const loadingConversation = cid !== null && snapshot === null && !syncUnavailable;
   const hasMessages = (snapshot?.messages.length ?? 0) > 0;
+  const lastUserMessage = snapshot?.messages.findLast(message => message.role === "user");
+  const latestUserMessageId = lastUserMessage?.message_id ?? lastUserMessage?.event_seq ?? null;
   const initialMemory = savedContext?.cid === cid ? savedContext.scroll : null;
   useLayoutEffect(() => {
     if (!cid && initialMemory?.restoreFocus) {
@@ -522,6 +531,8 @@ export function Workbench({
           key={"feed:" + user + ":" + (cid ?? "new")}
           firstEventSeq={snapshot?.first_event_seq}
           hasMessages={hasMessages}
+          hasActiveRun={Boolean(currentRun)}
+          latestUserMessageId={latestUserMessageId}
           initialMemory={initialMemory}
           onScrollChange={onScrollChange}
           onReturnFocusConsumed={onReturnFocusConsumed}
@@ -620,18 +631,21 @@ export function Workbench({
               const messageId = String(e.payload.message_id);
               const reason = runFailureReason(e.payload.code);
               const alreadyApplied = appliedMessageIds.includes(messageId);
+              const withdrawHint = queries.queries.length > 0
+                ? "撤回后可核对旧SQL，或重新补充条件。"
+                : "撤回后可重新编辑发送，或直接补充新消息继续。";
               return (
                 <p className="error" key={e.event_id}>
-                  这条输入未完成。{reason ? reason + " " : ""}{alreadyApplied ? "条件修改已生效，请直接补充新消息继续。" : "撤回后可核对旧SQL，或重新补充条件。"}
+                  这条输入未完成。{reason ? reason + " " : ""}{alreadyApplied ? "条件修改已生效，请直接补充新消息继续。" : withdrawHint}
                   {!alreadyApplied && (
-                    <button onClick={() => void withdraw(messageId)}>
+                    <button type="button" className="error-action" onClick={() => void withdraw(messageId)}>
                       撤回未完成输入
                     </button>
                   )}
                 </p>
               );
             })}
-            {latestRun?.state === "failed" && (
+            {latestRun?.state === "failed" && failedInputs.length === 0 && (
               <p className="error">
                 有一轮处理失败，已保存的记录仍可回看。可补充消息继续。
               </p>
@@ -657,7 +671,7 @@ export function Workbench({
         </div>
         </ConversationFeed>
         {currentRun && <RunActivity run={currentRun} label={activityText} onStop={() => void cancel()}/>}
-        {cid && <SkillSelections key={"skills:" + space + ":" + user + ":" + cid} cid={cid} onManage={onManageSkills} refreshRevision={skillRefreshRevision + ":" + (snapshot?.runs.map(run => run.run_id + ":" + run.state).join(",") ?? "")}/> }
+        {cid && <SkillSelections key={"skills:" + space + ":" + user + ":" + cid} cid={cid} onManage={onManageSkills} selectionRevision={skillRefreshRevision} runRevision={snapshot?.runs.map(run => run.run_id + ":" + run.state).join(",") ?? ""}/> }
         <div className="composer">
           <label className="sr-only" htmlFor="question">
             你的数据问题
@@ -668,7 +682,7 @@ export function Workbench({
             maxLength={32000}
             value={text}
             onChange={(e) => changeText(e.target.value)}
-            placeholder="继续提问，或补充、纠正刚才的内容…"
+            placeholder={hasMessages ? "继续提问，或补充、纠正刚才的内容…" : "输入你的数据问题，如口径、取数或分析需求…"}
             rows={2}
             onKeyDown={(e) => {
               if (

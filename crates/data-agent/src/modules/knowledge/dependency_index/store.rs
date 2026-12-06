@@ -365,6 +365,59 @@ pub async fn resolve_selection_in_tx(
     })
 }
 
+// 批量先核已索引的规范 entry_path，只对未命中的旧 entry_id 回退单条存档正文解析。
+pub async fn resolve_selections_in_tx(
+    tx: &mut AppTx<'_>,
+    selections: &[DependencySelection],
+) -> Result<Vec<DependencySelection>> {
+    let mut non_empty = Vec::new();
+    let mut seen = HashSet::new();
+    for selection in selections {
+        if !selection.path.is_empty()
+            && seen.insert((selection.object_id.as_str(), selection.version))
+        {
+            non_empty.push((selection.object_id.as_str(), selection.version));
+        }
+    }
+    let mut indexed = HashSet::new();
+    for chunk in non_empty.chunks(200) {
+        let tuple_list = placeholders(chunk.len(), 2);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT DISTINCT owner_id,owner_version,entry_path FROM knowledge_dependencies WHERE (owner_id,owner_version) IN ({tuple_list})"
+        )));
+        for (owner, version) in chunk {
+            query = query.bind(*owner).bind(*version);
+        }
+        for row in query.fetch_all(tx.connection()).await? {
+            indexed.insert((
+                row.get::<String, _>("owner_id"),
+                row.get::<u64, _>("owner_version"),
+                row.get::<String, _>("entry_path"),
+            ));
+        }
+    }
+    let mut resolved = Vec::with_capacity(selections.len());
+    for selection in selections {
+        if selection.path.is_empty()
+            || indexed.contains(&(
+                selection.object_id.clone(),
+                selection.version,
+                selection.path.clone(),
+            ))
+        {
+            resolved.push(selection.clone());
+        } else {
+            resolved.push(resolve_selection_in_tx(tx, selection).await?.unwrap_or(
+                DependencySelection {
+                    path: String::new(),
+                    ..selection.clone()
+                },
+            ));
+        }
+    }
+    Ok(resolved)
+}
+
 // 选中范围保留在索引读取中，不能把同对象另一个条目的依赖带进来。
 pub async fn selected_dependencies_in_tx(
     tx: &mut AppTx<'_>,

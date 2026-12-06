@@ -60,6 +60,30 @@ pub async fn initialize(
         let service = json!({"id":"deployment-deepseek","name":"DeepSeek（启动配置）","provider_id":"deepseek","api":"openai-completions","base_url":std::env::var("DEEPSEEK_BASE_URL").unwrap_or_else(|_|"https://api.deepseek.com".into()),"enabled":true,"credential_configured":key.is_some()});
         sqlx::query("INSERT INTO model_services(space_id,id,version,payload,last_fingerprint) VALUES(?,?,1,?,?)").bind(space).bind("deployment-deepseek").bind(&service).bind(fingerprint(&service)).execute(tx.connection()).await?;
         sqlx::query("INSERT INTO model_service_versions(space_id,id,version,payload,encrypted_key,updated_by) VALUES(?,?,1,?,?,'deployment')").bind(space).bind("deployment-deepseek").bind(&service).bind(encrypted).execute(tx.connection()).await?;
+        let default_thinking_for = |id: &str| -> Result<String> {
+            if id == profile.model_id {
+                Ok(serde_json::to_value(profile)
+                    .map_err(|_| crate::types::Error::new("unavailable"))?["thinking_level"]
+                    .as_str()
+                    .unwrap_or("off")
+                    .to_owned())
+            } else {
+                Ok("off".into())
+            }
+        };
+        let capability_source = profile
+            .capability_source
+            .as_ref()
+            .map(|value| serde_json::to_value(value).map_err(|_| Error::new("unavailable")))
+            .transpose()?;
+        if let Some(context_window) = profile.context_window {
+            super::capacity::plan(
+                context_window as u64,
+                profile.input_limit as u64,
+                profile.output_limit as u64,
+            )
+            .map_err(|_| Error::new("invalid_input"))?;
+        }
         for (id, label, levels, input, output) in [
             (
                 "deepseek-flash",
@@ -76,7 +100,20 @@ pub async fn initialize(
                 "3960000",
             ),
         ] {
-            let model = json!({"id":id,"service_id":"deployment-deepseek","model_id":id,"label":label,"thinking_levels":levels,"reasoning_supported":true,"default_thinking":if id==profile.model_id {serde_json::to_value(profile).map_err(|_| crate::types::Error::new("unavailable"))?["thinking_level"].as_str().unwrap_or("off").to_owned()} else {"off".into()},"input_limit":profile.input_limit,"output_limit":profile.output_limit,"payload_bytes_limit":profile.payload_bytes_limit.unwrap_or(65536),"input_rate":input,"output_rate":output,"enabled":true,"legacy":true});
+            let mut model = json!({"id":id,"service_id":"deployment-deepseek","model_id":id,"label":label,"thinking_levels":levels,"reasoning_supported":true,"default_thinking":default_thinking_for(id)?,"input_limit":profile.input_limit,"output_limit":profile.output_limit,"payload_bytes_limit":profile.payload_bytes_limit.unwrap_or(65536),"input_rate":input,"output_rate":output,"enabled":true,"legacy":true});
+            // 启动配置声明了总窗口、超时或能力来源时完整透传，避免被压回旧 64K 兼容路径。
+            let object = model
+                .as_object_mut()
+                .ok_or(crate::types::Error::new("unavailable"))?;
+            if let Some(context_window) = profile.context_window {
+                object.insert("context_window".into(), json!(context_window));
+            }
+            if let Some(request_timeout_ms) = profile.request_timeout_ms {
+                object.insert("request_timeout_ms".into(), json!(request_timeout_ms));
+            }
+            if let Some(source) = &capability_source {
+                object.insert("capability_source".into(), source.clone());
+            }
             sqlx::query("INSERT INTO model_definitions(space_id,id,version,payload,last_fingerprint) VALUES(?,?,1,?,?)").bind(space).bind(id).bind(&model).bind(fingerprint(&model)).execute(tx.connection()).await?;
             sqlx::query("INSERT INTO model_definition_versions(space_id,id,version,payload,updated_by) VALUES(?,?,1,?,'deployment')").bind(space).bind(id).bind(&model).execute(tx.connection()).await?;
         }

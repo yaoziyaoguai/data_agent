@@ -3,7 +3,6 @@ mod maintenance_impact;
 mod store;
 mod structure;
 pub use maintenance_impact::find_dependents_in_tx;
-pub use store::check_read_access_in_tx;
 pub use store::live_table_ids_in_tx;
 pub use store::table_objects_in_tx;
 pub use store::{
@@ -23,6 +22,9 @@ pub use store::{
     bound_source_index_embedding_in_tx, claim_source_index_in_tx,
     freeze_source_index_embedding_in_tx, platform_source_index_progress_in_tx,
     register_source_index_target_in_tx, renew_source_index_lease_in_tx, source_index_heads_in_tx,
+};
+pub use store::{
+    check_enabled_in_space_in_tx, check_enabled_readable_ids_in_tx, check_read_access_in_tx,
 };
 pub use store::{document_parts_in_tx, save_document_in_tx};
 pub use store::{

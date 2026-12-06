@@ -1,6 +1,6 @@
 .lineage-flow {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 24px minmax(0, .85fr) 24px minmax(0, 1.2fr);
+  grid-template-columns: minmax(0, 1fr) 24px minmax(0, .8fr) 24px minmax(0, 1.35fr);
   grid-template-areas: "upstream upstream-link current downstream-link downstream";
   align-items: start;
   margin: 14px 0 20px;
@@ -52,8 +52,11 @@
   border-top: 1px solid #e3e8f1;
 }
 .lineage-nodes button {
+  font-size: 13px;
+  line-height: 1.45;
   font-weight: 600;
   text-align: left;
+  overflow-wrap: break-word;
 }
 .lineage-nodes small,
 .lineage-empty {

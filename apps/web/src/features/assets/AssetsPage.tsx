@@ -23,7 +23,7 @@ export function AssetsPage({
   onUseSkill: (asset: Asset) => Promise<void>;
 }) {
   const [assets, setAssets] = useState<Asset[]>([]);
-  const [loadedUser, setLoadedUser] = useState(user);
+  const [loadedUser, setLoadedUser] = useState<string | null>(null);
   const [tab, setTab] = useState<"memory" | "skill" | "shared">(initialTab);
   const [previewDraft, setPreviewDraft] = useState<string | null>(null);
   const [editing, setEditing] = useState<Asset | null | undefined>();
@@ -66,17 +66,19 @@ export function AssetsPage({
       const result = await api("AssetList", "/assets");
       if (page === pageSession.current && request === listRequest.current) {
         setAssets(result.assets);
+        setLoadedUser(user);
         setListError("");
       }
     } catch {
       if (page === pageSession.current && request === listRequest.current) {
+        setLoadedUser(user);
         setListError("列表暂时未能更新，已收到的保存或发布成功回执仍然有效。请重新加载列表。");
       }
     }
   };
   useEffect(() => {
     pageSession.current++;
-    setLoadedUser(user); setAssets([]); setEditing(undefined);
+    setLoadedUser(null); setAssets([]); setEditing(undefined);
     setPublishing(null); setSuggesting(null); setSaving(false);
     setName(""); setBody(""); setScope(""); setFiles([]); setDependencies([]);
     setError(""); setNotice(""); setBackgroundOutcome(""); setListError("");
@@ -156,7 +158,13 @@ export function AssetsPage({
       if (saveOperation.current.key !== key) saveOperation.current = {key, id: crypto.randomUUID()};
       const saved = await api("Asset", "/assets", "POST", { ...input, operation_id: saveOperation.current.id });
       if (page !== pageSession.current) return;
-      // 窗口状态只归原编辑所有；已提交的数据仍须同步到当前页面的列表。
+      // 窗口状态只归原编辑所有；已提交的数据先即时同步到当前列表，避免关闭弹窗后闪现旧草稿，再与服务端全量对齐。
+      setAssets(previous => {
+        const replaced = previous.filter(item => !editingDraft || item.id !== editingDraft.id || item.id === saved.id);
+        return replaced.some(item => item.id === saved.id)
+          ? replaced.map(item => item.id === saved.id ? saved : item)
+          : [saved, ...replaced];
+      });
       if (session === editorSession.current) {
         confirmClose.markSaved();
         setEditing(undefined);

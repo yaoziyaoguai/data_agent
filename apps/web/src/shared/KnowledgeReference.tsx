@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { KnowledgeObject } from "../../../../packages/contracts/generated/boundary.ts";
-import { api } from "./api.ts";
+import { readKnowledgeObject } from "./api.ts";
 
 export function KnowledgeReference({ id, path, onOpen }: { id: string; path?: string; onOpen?: (id: string) => void }) {
   const [object, setObject] = useState<KnowledgeObject | null>(null);
@@ -8,7 +8,7 @@ export function KnowledgeReference({ id, path, onOpen }: { id: string; path?: st
   useEffect(() => {
     let current = true;
     setObject(null); setFailed(false);
-    void api("KnowledgeObject", "/knowledge/" + id).then(value => { if (current) setObject(value); }).catch(() => { if (current) setFailed(true); });
+    void readKnowledgeObject(id).then(value => { if (current) setObject(value); }).catch(() => { if (current) setFailed(true); });
     return () => { current = false; };
   }, [id]);
   const entry = object?.entries.find(entry => entry.entry_id === path || entry.path === path);

@@ -6,7 +6,7 @@ const labels: Record<ConversationSkillSelection['availability'], string> = {
   available: '已选用', version_changed: '方法有更新，请重新选用', disabled: '已停用',
   dependency_unavailable: '依赖资料已失效或无权读取', unavailable: '已删除或不可访问',
 };
-export function SkillSelections({cid, onManage, refreshRevision}: {cid: string; onManage: () => void; refreshRevision?: string}) {
+export function SkillSelections({cid, onManage, selectionRevision = 0, runRevision = ''}: {cid: string; onManage: () => void; selectionRevision?: number; runRevision?: string}) {
   const [items, setItems] = useState<ConversationSkillSelection[]>([]);
   const [next, setNext] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -21,7 +21,12 @@ export function SkillSelections({cid, onManage, refreshRevision}: {cid: string; 
   activeConversation.current = cid;
   const pendingRemovals = useRef(new Map<string, SkillSelectionRemoval>());
   const reload = useRef<() => void>(() => {});
-  const observedRevision = useRef(refreshRevision ?? '');
+  const itemsCount = useRef(0);
+  const hasError = useRef(false);
+  itemsCount.current = items.length;
+  hasError.current = error !== '';
+  const observedSelectionRevision = useRef(selectionRevision);
+  const observedRunRevision = useRef(runRevision);
   useEffect(() => {
     let current = true, busy = false, refreshRequested = false, generation = 0;
     pages.current = 1;
@@ -63,12 +68,18 @@ export function SkillSelections({cid, onManage, refreshRevision}: {cid: string; 
     return () => { current = false; window.removeEventListener('focus', update); document.removeEventListener('visibilitychange', update); };
   }, [cid]);
   useEffect(() => {
-    const revision = refreshRevision ?? '';
-    if (observedRevision.current !== revision) {
-      observedRevision.current = revision;
+    if (observedSelectionRevision.current !== selectionRevision) {
+      observedSelectionRevision.current = selectionRevision;
       reload.current();
     }
-  }, [refreshRevision]);
+  }, [selectionRevision]);
+  useEffect(() => {
+    if (observedRunRevision.current !== runRevision) {
+      observedRunRevision.current = runRevision;
+      // 无已选 Skill 时，运行态变更不影响移除按钮或方法可用性，不重复拉取空列表。
+      if (itemsCount.current > 0 || hasError.current) reload.current();
+    }
+  }, [runRevision]);
   const remove = async (item: ConversationSkillSelection) => {
     if (removing || changeBlocked) return;
     const origin = cid;

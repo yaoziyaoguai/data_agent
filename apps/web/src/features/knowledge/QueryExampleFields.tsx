@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { KnowledgeObject, EvidenceRef, QueryExampleParameter } from "../../../../../packages/contracts/generated/boundary.ts";
-import { api } from "../../shared/api.ts";
+import { readKnowledgeObject } from "../../shared/api.ts";
 import { KnowledgePicker } from "../../shared/KnowledgePicker.tsx";
 import type { Draft, TableReference } from "./semantic-structure-draft.ts";
 
@@ -12,10 +12,7 @@ export function TableName({ value }: { value: TableReference | undefined }) {
       setName("尚未指定");
       return;
     }
-    void api(
-      "KnowledgeObject",
-      "/knowledge/" + encodeURIComponent(value.object_id),
-    )
+    void readKnowledgeObject(value.object_id)
       .then((object) => {
         if (live)
           setName(
@@ -65,10 +62,7 @@ function EvidenceDependency({
     let live = true;
     setObject(null);
     setError("");
-    void api(
-      "KnowledgeObject",
-      "/knowledge/" + encodeURIComponent(value.object_id),
-    )
+    void readKnowledgeObject(value.object_id)
       .then((item) => {
         if (live) setObject(item);
       })

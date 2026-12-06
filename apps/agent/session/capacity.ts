@@ -193,3 +193,24 @@ export function toolResponseCapacity(
     },
   };
 }
+
+export const SAFE_MODEL_ERROR_CODES = new Set([
+  "model_timeout", "model_auth_failed", "model_rate_limited", "model_service_unavailable",
+  "model_network_error", "model_quota_exhausted", "model_retry_exhausted", "model_request_failed",
+  "model_budget_exhausted", "model_usage_unknown", "model_usage_invalid", "model_input_limit",
+  "model_output_limit", "model_limits_exceeded", "model_finalize_unconfirmed", "model_unavailable",
+  "stale_context", "request_too_large: model_input_limit", "run_cancelled",
+]);
+
+// Pi 压缩失败会把底层原因包进 "Summarization failed: ..."；还原受控错误码，避免被 Worker 误判 500 反复重试。
+export function classifyCompactionError(error: unknown): unknown {
+  if (!(error instanceof Error)) return error;
+  if (/generation hit the token cap/i.test(error.message)) {
+    return new Error("model_output_limit");
+  }
+  const wrapped = /^(?:Summarization|Turn prefix summarization) failed: (.+)$/.exec(error.message);
+  if (wrapped && SAFE_MODEL_ERROR_CODES.has(wrapped[1])) {
+    return Object.assign(new Error("model_run_failed"), { code: wrapped[1] });
+  }
+  return error;
+}

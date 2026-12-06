@@ -377,7 +377,7 @@ export function ModelFields({
           tokens（模型总窗口）、最大输入 tokens（请求输入策略）、最大输出
           tokens（含思考的单次输出）、请求体 MiB（完整 JSON 字节）、请求超时秒。
         </p>
-        {providerId === "deepseek" && draft.model_id === "deepseek-flash" && (
+        {providerId === "deepseek" && (draft.model_id === "deepseek-flash" || draft.model_id === "deepseek-v4-pro") && (
           <div className="configuration-grid">
             <button
               type="button"
@@ -385,7 +385,9 @@ export function ModelFields({
                 change({ ...draft, ...deepseekInitialValues })
               }
             >
-              填入 DeepSeek Flash 已核对初值（1M 窗口）
+              {draft.model_id === "deepseek-flash"
+                ? "填入 DeepSeek Flash 已核对初值（1M 窗口）"
+                : "填入 DeepSeek Pro 已核对初值（1M 窗口）"}
             </button>
             <button
               type="button"

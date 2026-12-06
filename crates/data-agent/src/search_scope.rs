@@ -1,6 +1,278 @@
-use crate::types::{Error, Result};
-use serde_json::Value;
+use crate::types::{
+    Error, KNOWLEDGE_PROJECTION, KNOWLEDGE_STRIDE, KNOWLEDGE_WINDOW, Result, knowledge_record_id,
+};
+use serde_json::{Value, json};
 use sqlx::{MySql, QueryBuilder};
+use std::cmp::Reverse;
+
+// 词法后备共用的条目快照与窗口评分：MySQL 先按对象/条目预过滤，Rust 以 O(N) 步长切片并保持完全一致的相关性排序。
+pub struct LexicalEntryRow {
+    pub id: String,
+    pub version: u64,
+    pub name: String,
+    pub kind: String,
+    pub entry_id: Option<Value>,
+    pub path: Option<Value>,
+    pub statement_id: Option<Value>,
+    pub label: String,
+    pub is_query_example: bool,
+    pub question: String,
+    pub parameters: Value,
+    pub text: String,
+    pub entry_offset: usize,
+}
+
+// 为 entries CTE 追加无损预过滤，单次 LOWER 后过滤未命中长文档；查询含全角冒号时跳过正文预滤以免跨界漏召回。
+pub fn push_lexical_entry_select(
+    sql: &mut QueryBuilder<MySql>,
+    query: &str,
+    terms: &[String],
+    include_document_statements: bool,
+) {
+    let query_terms: Vec<&String> = terms.iter().take(24).collect();
+    let head_chars = query_terms
+        .iter()
+        .map(|term| term.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let can_prefilter = !query_terms.iter().any(|term| term.contains('：'));
+    sql.push(
+        " SELECT id,version,name,kind,entry_id,path,statement_id,label,is_query_example,question,parameters,text,entry_offset \
+          FROM (SELECT /*+ NO_MERGE(entries) */ id,version,name,kind,entry_id,path,statement_id,label,is_query_example,question,parameters,text,CAST(entry_offset AS UNSIGNED) AS entry_offset, \
+            LOWER(name) AS lower_name, \
+            LOWER(CONCAT(name,' ',kind,'  ',label,'：',LEFT(text,",
+    )
+    .push(head_chars as u64)
+    .push(
+        "))) AS prefix_head_lower, \
+            LOWER(text) AS text_lower \
+          FROM entries WHERE CHAR_LENGTH(text)>0 AND (kind<>'document' OR ",
+    )
+    .push(if include_document_statements {
+        "TRUE"
+    } else {
+        "statement_id IS NULL"
+    })
+    .push(")) AS prepared");
+    if !can_prefilter {
+        return;
+    }
+    sql.push(" WHERE (is_query_example OR INSTR(lower_name,")
+        .push_bind(query.to_lowercase())
+        .push(")>0");
+    for term in &query_terms {
+        sql.push(" OR INSTR(prefix_head_lower,")
+            .push_bind((*term).clone())
+            .push(")>0 OR INSTR(text_lower,")
+            .push_bind((*term).clone())
+            .push(")>0");
+    }
+    sql.push(")");
+}
+
+pub fn decode_lexical_entry_row(row: &sqlx::mysql::MySqlRow) -> Result<LexicalEntryRow> {
+    use sqlx::Row;
+    Ok(LexicalEntryRow {
+        id: row.try_get("id")?,
+        version: row.try_get("version")?,
+        name: row.try_get("name")?,
+        kind: row.try_get("kind")?,
+        entry_id: row
+            .try_get::<Option<sqlx::types::Json<Value>>, _>("entry_id")?
+            .map(|value| value.0),
+        path: row
+            .try_get::<Option<sqlx::types::Json<Value>>, _>("path")?
+            .map(|value| value.0),
+        statement_id: row
+            .try_get::<Option<sqlx::types::Json<Value>>, _>("statement_id")?
+            .map(|value| value.0),
+        label: row.try_get("label")?,
+        is_query_example: row.try_get::<i64, _>("is_query_example")? != 0,
+        question: row.try_get("question")?,
+        parameters: row.try_get::<sqlx::types::Json<Value>, _>("parameters")?.0,
+        text: row.try_get("text")?,
+        entry_offset: row.try_get::<u64, _>("entry_offset")? as usize,
+    })
+}
+
+fn json_sort_key(value: &Option<Value>) -> Option<String> {
+    value.as_ref().map(|v| match v.as_str() {
+        Some(s) => s.to_owned(),
+        None => v.to_string(),
+    })
+}
+
+pub fn score_lexical_entry_windows(
+    space: &str,
+    query: &str,
+    terms: &[String],
+    scoring_terms: &[String],
+    rows: Vec<LexicalEntryRow>,
+    quota: usize,
+    consumed: usize,
+) -> Vec<Value> {
+    let lowered_query = query.to_lowercase();
+    let query_terms: Vec<&str> = terms.iter().take(24).map(String::as_str).collect();
+    let score_base = scoring_terms.len() as i64 + 1;
+
+    struct ScoredWindow {
+        id: String,
+        version: String,
+        kind: String,
+        entry_id: Option<Value>,
+        path: Option<Value>,
+        statement_id: Option<Value>,
+        char_offset: usize,
+        statement_offset: usize,
+        char_length: usize,
+        name_hit: bool,
+        name_term_hits: i64,
+        term_hits: i64,
+    }
+
+    let mut scored = Vec::new();
+    for row in rows {
+        if row.text.is_empty() {
+            continue;
+        }
+        let lower_name = row.name.to_lowercase();
+        let name_hit = lower_name.contains(&lowered_query);
+        let name_term_hits = scoring_terms
+            .iter()
+            .filter(|term| lower_name.contains(term.as_str()))
+            .count() as i64;
+        let prefix_lower = format!(
+            "{} {} {} {}：",
+            row.name,
+            row.kind,
+            if row.is_query_example {
+                format!("适用问题：{}；参数：", row.question)
+            } else {
+                String::new()
+            },
+            row.label,
+        )
+        .to_lowercase();
+        let param_texts: Vec<String> = if row.is_query_example {
+            row.parameters
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|param| {
+                    format!(
+                        "{} {} {}",
+                        param.get("name").and_then(Value::as_str).unwrap_or(""),
+                        param.get("type").and_then(Value::as_str).unwrap_or(""),
+                        param
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                    )
+                    .to_lowercase()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let param_hit_for =
+            |term: &str| row.is_query_example && param_texts.iter().any(|text| text.contains(term));
+        let chars: Vec<char> = row.text.chars().collect();
+        let version = row.version.to_string();
+        for local_offset in (0..chars.len()).step_by(KNOWLEDGE_STRIDE) {
+            let char_length = KNOWLEDGE_WINDOW.min(chars.len() - local_offset);
+            let snippet_lower: String = chars[local_offset..local_offset + char_length]
+                .iter()
+                .collect::<String>()
+                .to_lowercase();
+            let mut search_text = String::with_capacity(prefix_lower.len() + snippet_lower.len());
+            search_text.push_str(&prefix_lower);
+            search_text.push_str(&snippet_lower);
+            let candidate_hit = name_hit
+                || query_terms
+                    .iter()
+                    .any(|term| search_text.contains(term) || param_hit_for(term));
+            if !candidate_hit {
+                continue;
+            }
+            let term_hits = scoring_terms
+                .iter()
+                .filter(|term| search_text.contains(term.as_str()) || param_hit_for(term.as_str()))
+                .count() as i64;
+            scored.push(ScoredWindow {
+                id: row.id.clone(),
+                version: version.clone(),
+                kind: row.kind.clone(),
+                entry_id: row.entry_id.clone(),
+                path: row.path.clone(),
+                statement_id: row.statement_id.clone(),
+                char_offset: row.entry_offset + local_offset,
+                statement_offset: local_offset,
+                char_length,
+                name_hit,
+                name_term_hits,
+                term_hits,
+            });
+        }
+    }
+
+    scored.sort_by(|a, b| {
+        Reverse(a.name_hit)
+            .cmp(&Reverse(b.name_hit))
+            .then_with(|| Reverse(a.name_term_hits).cmp(&Reverse(b.name_term_hits)))
+            .then_with(|| Reverse(a.term_hits).cmp(&Reverse(b.term_hits)))
+            .then_with(|| a.id.to_lowercase().cmp(&b.id.to_lowercase()))
+            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| json_sort_key(&a.entry_id).cmp(&json_sort_key(&b.entry_id)))
+            .then_with(|| json_sort_key(&a.path).cmp(&json_sort_key(&b.path)))
+            .then_with(|| json_sort_key(&a.statement_id).cmp(&json_sort_key(&b.statement_id)))
+            .then_with(|| a.char_offset.cmp(&b.char_offset))
+    });
+
+    scored
+        .into_iter()
+        .skip(consumed)
+        .take(quota)
+        .map(|item| {
+            let entry = json!({
+                "entry_id": item.entry_id,
+                "path": item.path,
+                "statement_id": item.statement_id,
+            });
+            let record = knowledge_record_id(
+                space,
+                &json!({"id": item.id, "version": item.version}),
+                &entry,
+                item.char_offset,
+            );
+            let score = i64::from(item.name_hit) * score_base * score_base
+                + item.name_term_hits * score_base
+                + item.term_hits;
+            json!({
+                "id": item.id,
+                "version": item.version,
+                "kind": item.kind,
+                "record_id": record,
+                "projection_version": KNOWLEDGE_PROJECTION,
+                "channel": "lexical",
+                "name_hit": item.name_hit,
+                "name_term_hits": item.name_term_hits,
+                "term_hits": item.term_hits,
+                "matches": [{
+                    "fragment_id": record,
+                    "entry_id": entry["entry_id"],
+                    "path": entry["path"],
+                    "statement_id": entry["statement_id"],
+                    "statement_offset": item.statement_offset as u64,
+                    "offset": item.char_offset,
+                    "length": item.char_length as u64,
+                    "content_hash": null,
+                    "score": score,
+                }],
+            })
+        })
+        .collect()
+}
 
 // 正式知识和可重建索引共用范围含义；范围不提供身份、来源或执行授权。
 #[derive(Clone, Debug, Default)]
@@ -279,5 +551,100 @@ mod tests {
         assert!(!statement.contains("x' OR true --"));
         assert!(!statement.contains("table-purchases"));
         assert!(statement.contains("JSON_TABLE"));
+    }
+    #[test]
+    fn lexical_window_scoring_matches_sliding_windows_and_query_example_parameters() {
+        let long_text = format!("{}语音任务达成率指标口径说明", "a".repeat(300));
+        let rows = vec![
+            LexicalEntryRow {
+                id: "metric-rate".into(),
+                version: 1,
+                name: "语音任务达成率".into(),
+                kind: "metric".into(),
+                entry_id: Some(json!("definition")),
+                path: Some(json!("definition")),
+                statement_id: None,
+                label: "口径定义".into(),
+                is_query_example: false,
+                question: String::new(),
+                parameters: json!([]),
+                text: long_text.clone(),
+                entry_offset: 0,
+            },
+            LexicalEntryRow {
+                id: "doc-rate".into(),
+                version: 1,
+                name: "座舱说明".into(),
+                kind: "document".into(),
+                entry_id: Some(json!("body")),
+                path: Some(json!("body")),
+                statement_id: None,
+                label: "正文".into(),
+                is_query_example: false,
+                question: String::new(),
+                parameters: json!([]),
+                text: format!("{}语音{}语音任务达成率", "b".repeat(10), "c".repeat(360)),
+                entry_offset: 0,
+            },
+            LexicalEntryRow {
+                id: "example-voice".into(),
+                version: 2,
+                name: "月度拆解模板".into(),
+                kind: "query_example".into(),
+                entry_id: Some(json!("sql")),
+                path: Some(json!("sql")),
+                statement_id: None,
+                label: "示例".into(),
+                is_query_example: true,
+                question: "按月查看统计".into(),
+                parameters: json!([{"name":"build_id","type":"string","description":"语音任务达成率版本过滤"}]),
+                text: "SELECT 1".into(),
+                entry_offset: 0,
+            },
+        ];
+        let terms = vec!["语音任务达成率".into(), "语音".into(), "达成".into()];
+        let hits =
+            score_lexical_entry_windows("demo", "语音任务达成率", &terms, &terms, rows, 10, 0);
+        // metric-rate 因 name_hit 排最前，同分按 char_offset 升序（0 在 280 前）；doc-rate 窗口 280 的 term_hits=3 排在窗口 0 (term_hits=1) 前面。
+        assert_eq!(hits.len(), 5);
+        assert_eq!(hits[0]["id"], "metric-rate");
+        assert_eq!(hits[0]["matches"][0]["offset"], 0);
+        assert_eq!(hits[0]["name_hit"], true);
+        assert_eq!(hits[1]["id"], "metric-rate");
+        assert_eq!(hits[1]["matches"][0]["offset"], 280);
+        assert_eq!(hits[2]["id"], "doc-rate");
+        assert_eq!(hits[2]["matches"][0]["offset"], 280);
+        assert_eq!(hits[2]["term_hits"], 3);
+        assert_eq!(hits[3]["id"], "example-voice");
+        assert_eq!(hits[3]["term_hits"], 3);
+        assert_eq!(hits[4]["id"], "doc-rate");
+        assert_eq!(hits[4]["matches"][0]["offset"], 0);
+        assert_eq!(hits[4]["term_hits"], 1);
+        // consumed/quota 切片按排序后的窗口位置推进。
+        let paged = score_lexical_entry_windows(
+            "demo",
+            "语音任务达成率",
+            &terms,
+            &terms,
+            vec![LexicalEntryRow {
+                id: "metric-rate".into(),
+                version: 1,
+                name: "语音任务达成率".into(),
+                kind: "metric".into(),
+                entry_id: Some(json!("definition")),
+                path: Some(json!("definition")),
+                statement_id: None,
+                label: "口径定义".into(),
+                is_query_example: false,
+                question: String::new(),
+                parameters: json!([]),
+                text: long_text,
+                entry_offset: 0,
+            }],
+            1,
+            1,
+        );
+        assert_eq!(paged.len(), 1);
+        assert_eq!(paged[0]["matches"][0]["offset"], 280);
     }
 }

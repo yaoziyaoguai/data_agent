@@ -140,7 +140,8 @@ function ReportChart({ chart, result, sourceLabels }: { chart: AnalysisReportCha
   const values = result.rows.map(row => row[measure]);
   const scale = decimalChartScale(values, chart.kind === "bar");
   const partial = result.truncated || !result.result_complete || result.saved_result_complete !== true || result.saved_row_count !== result.rows.length || !!result.next_cursor;
-  const width = Math.max(640, result.rows.length * 128);
+  const minWidth = result.rows.length * 128;
+  const width = Math.max(520, minWidth);
   const segments: string[][] = [[]];
   if (scale) scale.positions.forEach((position, index) => {
     if (position === null) { if (segments.at(-1)?.length) segments.push([]); }
@@ -153,7 +154,7 @@ function ReportChart({ chart, result, sourceLabels }: { chart: AnalysisReportCha
       : chart.kind === "bar" ? <div className="report-chart-scroll" tabIndex={0} role="region" aria-label={chart.title + "，全部分类与精确数值"}><div className="report-bars" role="list">{result.rows.map((row, index) => {
         const position = scale.positions[index]; const zero = scale.zero ?? 0;
         return <div className="report-bar-row" role="listitem" key={index}><span>{row[dimension] ?? "未填写"}</span><div className="report-bar-track"><i className="report-bar-zero" style={{ left: zero * 100 + "%" }}/>{position !== null && <b className={position < zero ? "negative" : ""} style={{ left: Math.min(position, zero) * 100 + "%", width: Math.abs(position - zero) * 100 + "%" }} />}</div><strong>{row[measure] ?? "无数据"}</strong></div>;
-      })}</div></div> : <div className="report-chart-scroll report-trend-scroll" tabIndex={0} role="region" aria-label={chart.title + "，全部时间点，可横向滚动"}><div style={{ width }}>
+      })}</div></div> : <div className="report-chart-scroll report-trend-scroll" tabIndex={0} role="region" aria-label={chart.title + "，全部时间点，可横向滚动"}><div style={{ width: "100%", minWidth }}>
         <svg className="report-trend" viewBox={`0 0 ${width} 180`} role="img" aria-label={chart.title + "，共 " + result.rows.length + " 个点，精确数值见下方"}>
           {scale.zero !== null && <line className="report-trend-zero" x1="0" x2={width} y1={160 - scale.zero * 140} y2={160 - scale.zero * 140} />}
           {segments.filter(segment => segment.length > 1).map((segment, index) => <polyline className="report-trend-line" key={index} points={segment.join(" ")} />)}
