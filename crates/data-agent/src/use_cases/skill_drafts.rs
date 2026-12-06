@@ -1,10 +1,11 @@
 use crate::{
     modules::{analysis, assets, conversations, queries, runtime},
     persistence::AppTx,
-    types::{AccessContext, Error, Result, epoch},
+    types::{AccessContext, Error, Result, epoch, fingerprint},
 };
 use serde_json::{Value, json};
 use sqlx::MySqlPool;
+use std::collections::{BTreeSet, HashSet};
 
 use super::context_authority::{self, AuthorityUse};
 
@@ -77,7 +78,31 @@ async fn evidence_in_tx(
     {
         return Err(Error::new("payload_limit"));
     }
-    super::knowledge::check_refs_in_tx(tx, ctx, &sources["knowledge_refs"]).await?;
+    let mut query_ids = BTreeSet::new();
+    for item in evidence
+        .as_array()
+        .ok_or(crate::types::Error::new("invalid_input"))?
+    {
+        for dependency in item["validated_sources"]["result_dependencies"]
+            .as_array()
+            .ok_or(Error::new("invalid_evidence"))?
+        {
+            query_ids.insert(text(dependency, "query_id")?.to_owned());
+        }
+    }
+    let ids: Vec<String> = query_ids.into_iter().collect();
+    let loaded = queries::read_map_in_tx(tx, ctx, &ids).await?;
+    let mut all_refs = Vec::new();
+    let mut seen_refs = HashSet::new();
+    let mut push_refs = |refs: &Value| -> Result<()> {
+        for r in refs.as_array().ok_or(Error::new("invalid_input"))? {
+            if seen_refs.insert(fingerprint(r)) {
+                all_refs.push(r.clone());
+            }
+        }
+        Ok(())
+    };
+    push_refs(&sources["knowledge_refs"])?;
     // 草稿归属保持当前版本；历史依据及查询分别按自己的原归属核对，不能改标为草稿条件。
     for item in evidence
         .as_array()
@@ -87,27 +112,38 @@ async fn evidence_in_tx(
             .as_array()
             .ok_or(Error::new("invalid_evidence"))?
         {
-            let query = queries::read_in_tx(tx, ctx, text(dependency, "query_id")?).await?;
-            super::analysis_evidence::assert_query(&query, cid, &item["reference"], dependency)?;
-            super::knowledge::check_refs_in_tx(tx, ctx, &query["knowledge_refs"]).await?;
+            let qid = text(dependency, "query_id")?;
+            let query = loaded.get(qid).ok_or(Error::new("not_available"))?;
+            super::analysis_evidence::assert_query(query, cid, &item["reference"], dependency)?;
+            push_refs(&query["knowledge_refs"])?;
         }
     }
+    super::knowledge::check_refs_in_tx(tx, ctx, &Value::Array(all_refs)).await?;
     Ok(evidence)
 }
 
-async fn result_sources(pool: &MySqlPool, ctx: &AccessContext, evidence: &Value) -> Result<()> {
+fn assert_evidence_results_checked(
+    evidence: &Value,
+    checked: &super::context_authority::CheckedTextResults,
+) -> Result<()> {
     let sources = super::analysis_reports::sources(evidence)?;
     for reference in sources["result_dependencies"]
         .as_array()
-        .ok_or(crate::types::Error::new("invalid_input"))?
+        .ok_or(Error::new("invalid_input"))?
     {
-        super::query_workflow::result_authority(
-            pool,
-            ctx,
-            text(reference, "query_id")?,
-            text(reference, "result_ref")?,
-        )
-        .await?;
+        let qid = text(reference, "query_id")?;
+        let result_ref = text(reference, "result_ref")?;
+        match checked.platform_verdict(qid, result_ref) {
+            Some(None) => {}
+            Some(Some(code)) => return Err(Error::new(code)),
+            None => return Err(Error::new("stale_context")),
+        }
+    }
+    if !checked.allows(
+        &super::analysis_reports::evidence_authority(evidence)?,
+        false,
+    ) {
+        return Err(Error::new("stale_context"));
     }
     Ok(())
 }
@@ -122,8 +158,8 @@ pub async fn validate_sources(
 ) -> Result<Value> {
     let (message, recovery_chain, run_id) = input_identity;
     let mut tx = AppTx::begin(pool).await?;
-    let conversation = conversations::lock_conversation_in_tx(&mut tx, ctx, cid).await?;
-    let message = conversations::read_message_in_tx(&mut tx, &conversation, message).await?;
+    conversations::assert_readable_in_tx(&mut tx, ctx, cid).await?;
+    let message = conversations::read_message_snapshot_in_tx(&mut tx, ctx, cid, message).await?;
     user_source_in_tx(&mut tx, &message, Some(text(input, "instruction_quote")?)).await?;
     analysis::assert_current_in_tx(
         &mut tx,
@@ -144,9 +180,16 @@ pub async fn validate_sources(
         )
         .await?,
     ];
+    let mut keys = BTreeSet::new();
+    for authority in &authorities {
+        keys.extend(context_authority::result_keys(authority, false)?);
+    }
+    let keys: Vec<_> = keys.into_iter().collect();
+    let local =
+        super::query_workflow::check_local_result_authorities_in_tx(&mut tx, ctx, &keys).await?;
     tx.commit().await?;
-    checked.include(pool, ctx, &authorities, false).await?;
-    result_sources(pool, ctx, &evidence).await?;
+    checked.finish_with_local(ctx, local, false).await?;
+    assert_evidence_results_checked(&evidence, checked)?;
     Ok(evidence)
 }
 
@@ -344,10 +387,17 @@ pub async fn read(pool: &MySqlPool, ctx: &AccessContext, draft_id: &str) -> Resu
             draft.body.as_ref().ok_or(Error::new("unavailable"))?,
         )?,
     ];
+    let mut keys = BTreeSet::new();
+    for authority in &authorities {
+        keys.extend(context_authority::result_keys(authority, false)?);
+    }
+    let keys: Vec<_> = keys.into_iter().collect();
+    let local =
+        super::query_workflow::check_local_result_authorities_in_tx(&mut tx, ctx, &keys).await?;
     tx.commit().await?;
     let mut checked = super::context_authority::CheckedTextResults::default();
-    checked.include(pool, ctx, &authorities, false).await?;
-    if let Err(error) = result_sources(pool, ctx, &evidence).await {
+    checked.finish_with_local(ctx, local, false).await?;
+    if let Err(error) = assert_evidence_results_checked(&evidence, &checked) {
         return unavailable_view(error);
     }
     // 网络查证后读取最新快照，预览不占用会话、消息或草稿的写锁。

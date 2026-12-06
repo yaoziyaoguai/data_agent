@@ -146,12 +146,15 @@ pub struct RunStart<'a> {
     pub job_lease_epoch: u64,
 }
 
-pub async fn locate_run(pool: &MySqlPool, run_id: &str) -> Result<String> {
-    sqlx::query_scalar("SELECT conversation_id FROM agent_runs WHERE id=?")
+pub async fn locate_run_binding(pool: &MySqlPool, run_id: &str) -> Result<(String, String)> {
+    sqlx::query_as("SELECT conversation_id,message_id FROM agent_runs WHERE id=?")
         .bind(run_id)
         .fetch_optional(pool)
         .await?
         .ok_or(Error::new("not_available"))
+}
+pub async fn locate_run(pool: &MySqlPool, run_id: &str) -> Result<String> {
+    locate_run_binding(pool, run_id).await.map(|(cid, _)| cid)
 }
 pub(super) async fn lock_run(tx: &mut AppTx<'_>, run_id: &str, cid: &str) -> Result<LockedRun> {
     tx.lock_rank(2)?;
@@ -646,11 +649,7 @@ pub async fn fail_message_runs_in_tx(tx: &mut AppTx<'_>, message_id: &str) -> Re
 }
 
 pub async fn locate_run_message(pool: &MySqlPool, run_id: &str) -> Result<String> {
-    sqlx::query_scalar("SELECT message_id FROM agent_runs WHERE id=?")
-        .bind(run_id)
-        .fetch_optional(pool)
-        .await?
-        .ok_or(Error::new("not_available"))
+    locate_run_binding(pool, run_id).await.map(|(_, mid)| mid)
 }
 
 pub(super) async fn interrupt_run(tx: &mut AppTx<'_>, run: &LockedRun) -> Result<()> {

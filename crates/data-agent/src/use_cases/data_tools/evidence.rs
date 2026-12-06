@@ -626,3 +626,36 @@ pub(super) async fn read_knowledge(
     contracts::validate("KnowledgeReadReply", &reply)?;
     Ok((reply, adopted_assets))
 }
+
+pub(super) async fn read_source(
+    tx: &mut AppTx<'_>,
+    ctx: &AccessContext,
+    args: &Value,
+    source_gate: Option<&SourceGate>,
+    response_budget: Option<&contracts::generated::ResponseBudget>,
+) -> Result<Value> {
+    let request: contracts::generated::SourceReadInput =
+        serde::Deserialize::deserialize(args).map_err(|_| Error::new("invalid_input"))?;
+    let source = match request.citation.source.kind {
+        contracts::generated::SourceKeyKind::Document => {
+            format!("document-{}", request.citation.source.id)
+        }
+        contracts::generated::SourceKeyKind::Platform => request.citation.source.id.clone(),
+    };
+    if let Some(gate) = source_gate {
+        gate.assert_source_arg(&source)?;
+    }
+    let reply = super::super::knowledge_sources::read_citation_page_in_tx(
+        tx,
+        ctx,
+        request.citation,
+        request.limit.unwrap_or(8192) as usize,
+    )
+    .await?;
+    let reply = super::super::evidence_delivery::source_reply(
+        serde_json::to_value(reply).map_err(|_| Error::new("unavailable"))?,
+        response_budget,
+    )?;
+    contracts::validate("SourceReadReply", &reply)?;
+    Ok(reply)
+}

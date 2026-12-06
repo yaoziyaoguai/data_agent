@@ -3,7 +3,7 @@ use crate::{
     State,
     request::{ContractBody, ContractQuery, RawContractBody, request_contracts},
     routes::{
-        catalog_user, failure, internal_for_run, respond, semantic_user, user, wire_response,
+        catalog_user, failure, internal_run_context, respond, semantic_user, user, wire_response,
     },
 };
 use axum::{
@@ -483,14 +483,20 @@ pub async fn register(
     headers: HeaderMap,
     RawContractBody { value: input, raw }: RawContractBody<DataToolInvocation>,
 ) -> ResponseResult {
-    let ctx = internal_for_run(&state, &headers, &input.run_id)
+    let run = internal_run_context(&state, &headers, &input.run_id)
         .await
         .map_err(failure)?;
     respond!(
         OperationReceipt,
-        use_cases::data_tools::register_validated(&state.pool, &ctx, &input, raw)
-            .await
-            .map_err(failure)?,
+        use_cases::data_tools::register_validated_with_cid(
+            &state.pool,
+            &run.context,
+            &run.conversation_id,
+            &input,
+            raw,
+        )
+        .await
+        .map_err(failure)?,
     )
 }
 pub async fn tool(
@@ -498,16 +504,23 @@ pub async fn tool(
     headers: HeaderMap,
     RawContractBody { value: input, raw }: RawContractBody<DataToolInvocation>,
 ) -> ResponseResult {
-    let ctx = internal_for_run(&state, &headers, &input.run_id)
+    let run = internal_run_context(&state, &headers, &input.run_id)
         .await
         .map_err(failure)?;
-    let ctx = use_cases::knowledge::catalog_context(&ctx)
+    let ctx = use_cases::knowledge::catalog_context(&run.context)
         .await
         .map_err(failure)?;
     wire_response::<DataToolOutcome>(
-        use_cases::data_tools::invoke_validated(&state.pool, &ctx, &input, raw)
-            .await
-            .map_err(failure)?,
+        use_cases::data_tools::invoke_validated_with_run(
+            &state.pool,
+            &ctx,
+            &run.conversation_id,
+            &run.message_id,
+            &input,
+            raw,
+        )
+        .await
+        .map_err(failure)?,
     )
 }
 pub async fn tool_rejection(
@@ -515,16 +528,19 @@ pub async fn tool_rejection(
     headers: HeaderMap,
     RawContractBody { value: input, raw }: RawContractBody<DataToolInvocation>,
 ) -> ResponseResult {
-    let ctx = internal_for_run(&state, &headers, &input.run_id)
-        .await
-        .map_err(failure)?;
-    let ctx = use_cases::knowledge::catalog_context(&ctx)
+    let run = internal_run_context(&state, &headers, &input.run_id)
         .await
         .map_err(failure)?;
     wire_response::<DataToolOutcome>(
-        use_cases::data_tools::recorded_rejection_validated(&state.pool, &ctx, &input, raw)
-            .await
-            .map_err(failure)?,
+        use_cases::data_tools::recorded_rejection_validated_with_cid(
+            &state.pool,
+            &run.context,
+            &run.conversation_id,
+            &input,
+            raw,
+        )
+        .await
+        .map_err(failure)?,
     )
 }
 pub async fn proposals(AxumState(state): AxumState<State>, headers: HeaderMap) -> ResponseResult {

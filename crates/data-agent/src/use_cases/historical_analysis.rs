@@ -132,6 +132,16 @@ fn with_sources(mut entry: Value, authority: Value) -> Result<Value> {
     Ok(entry)
 }
 
+pub(super) fn query_projection_with_created_at(
+    query: &Value,
+    created_at: &str,
+    conditions: &Value,
+) -> Result<Value> {
+    let mut authority = super::context_authority::from_sources(query)?;
+    super::context_authority::observe(&mut authority, &conditions["knowledge_refs"])?;
+    with_sources(query_projection(query, created_at, conditions), authority)
+}
+
 pub(super) async fn query_projection_in_tx(
     tx: &mut AppTx<'_>,
     ctx: &AccessContext,
@@ -140,9 +150,7 @@ pub(super) async fn query_projection_in_tx(
 ) -> Result<Value> {
     let qid = query["id"].as_str().ok_or(Error::new("stale_context"))?;
     let created_at = queries::created_at_in_tx(tx, ctx, qid).await?;
-    let mut authority = super::context_authority::from_sources(query)?;
-    super::context_authority::observe(&mut authority, &conditions["knowledge_refs"])?;
-    with_sources(query_projection(query, &created_at, conditions), authority)
+    query_projection_with_created_at(query, &created_at, conditions)
 }
 
 pub(super) fn report_projection_with_sources(report: &Value) -> Result<Value> {

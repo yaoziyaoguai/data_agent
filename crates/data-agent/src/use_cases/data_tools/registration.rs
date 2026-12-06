@@ -434,12 +434,22 @@ pub async fn recorded_rejection_validated(
     request: &contracts::generated::DataToolInvocation,
     input: Value,
 ) -> Result<Value> {
-    let name = text(&input, "tool_name")?;
     let cid = runtime::locate_run(pool, &request.run_id).await?;
+    recorded_rejection_validated_with_cid(pool, ctx, &cid, request, input).await
+}
+
+pub async fn recorded_rejection_validated_with_cid(
+    pool: &MySqlPool,
+    ctx: &AccessContext,
+    cid: &str,
+    request: &contracts::generated::DataToolInvocation,
+    input: Value,
+) -> Result<Value> {
+    let name = text(&input, "tool_name")?;
     let mut tx = AppTx::begin(pool).await?;
-    let conv = conversations::lock_conversation_in_tx(&mut tx, ctx, &cid).await?;
+    let conv = conversations::lock_conversation_in_tx(&mut tx, ctx, cid).await?;
     conversations::assert_turn_in_tx(&tx, &conv, &request.run_id, epoch(&request.lease_epoch)?)?;
-    let run = runtime::lock_run_in_tx(&mut tx, &request.run_id, &cid).await?;
+    let run = runtime::lock_run_in_tx(&mut tx, &request.run_id, cid).await?;
     let tool = runtime::lock_tool_call_in_tx(&mut tx, &run, &request.sdk_tool_call_id)
         .await?
         .ok_or(Error::new("not_available"))?;
@@ -465,12 +475,22 @@ pub async fn register_validated(
     request: &contracts::generated::DataToolInvocation,
     input: Value,
 ) -> Result<Value> {
-    let name = text(&input, "tool_name")?;
     let cid = runtime::locate_run(pool, &request.run_id).await?;
+    register_validated_with_cid(pool, ctx, &cid, request, input).await
+}
+
+pub async fn register_validated_with_cid(
+    pool: &MySqlPool,
+    ctx: &AccessContext,
+    cid: &str,
+    request: &contracts::generated::DataToolInvocation,
+    input: Value,
+) -> Result<Value> {
+    let name = text(&input, "tool_name")?;
     let mut tx = AppTx::begin(pool).await?;
-    let conv = conversations::lock_conversation_in_tx(&mut tx, ctx, &cid).await?;
+    let conv = conversations::lock_conversation_in_tx(&mut tx, ctx, cid).await?;
     conversations::assert_turn_in_tx(&tx, &conv, &request.run_id, epoch(&request.lease_epoch)?)?;
-    let run = runtime::lock_run_in_tx(&mut tx, &request.run_id, &cid).await?;
+    let run = runtime::lock_run_in_tx(&mut tx, &request.run_id, cid).await?;
     let fp = fingerprint(&json!({"name":name,"arguments":input["arguments"]}));
     let (operation, tool_contract_version) = if let Some(tool) =
         runtime::lock_tool_call_in_tx(&mut tx, &run, &request.sdk_tool_call_id).await?
@@ -503,7 +523,7 @@ pub async fn register_validated(
             task = None;
         } else if args["finalize_current_answer"] != true {
             if let Some(id) = target {
-                task = match analysis::read_task_in_tx(&mut tx, &cid, id).await {
+                task = match analysis::read_task_in_tx(&mut tx, cid, id).await {
                     Ok(current) => {
                         Some((id.to_owned(), epoch(text(&current, "condition_version")?)?))
                     }

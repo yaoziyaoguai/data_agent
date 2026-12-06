@@ -176,6 +176,18 @@ pub async fn invoke_validated(
     request: &contracts::generated::DataToolInvocation,
     input: Value,
 ) -> Result<Value> {
+    let (cid, message_id) = runtime::locate_run_binding(pool, &request.run_id).await?;
+    invoke_validated_with_run(pool, ctx, &cid, &message_id, request, input).await
+}
+
+pub async fn invoke_validated_with_run(
+    pool: &MySqlPool,
+    ctx: &AccessContext,
+    cid: &str,
+    message_id: &str,
+    request: &contracts::generated::DataToolInvocation,
+    input: Value,
+) -> Result<Value> {
     // 目录读取需要可核对的表集合，控制和幂等回执则可在平台暂不可用时处理。
     if ctx
         .table_access
@@ -190,7 +202,7 @@ pub async fn invoke_validated(
     {
         return Err(Error::new("source_unavailable"));
     }
-    let result = super::execute(pool, ctx, input.clone()).await;
+    let result = super::execute(pool, ctx, cid, message_id, input.clone()).await;
     let result = result.map(|receipt| public_search_receipt(&input, receipt));
     if let Err(error) = &result
         && matches!(
@@ -226,17 +238,16 @@ pub async fn invoke_validated(
                 | "upstream_failed"
         )
     {
-        let cid = runtime::locate_run(pool, &request.run_id).await?;
         let text_results = super::super::context_authority::CheckedTextResults::default();
         let mut tx = AppTx::begin(pool).await?;
-        let conv = conversations::lock_conversation_in_tx(&mut tx, ctx, &cid).await?;
+        let conv = conversations::lock_conversation_in_tx(&mut tx, ctx, cid).await?;
         conversations::assert_turn_in_tx(
             &tx,
             &conv,
             &request.run_id,
             epoch(&request.lease_epoch)?,
         )?;
-        let run = runtime::lock_run_in_tx(&mut tx, &request.run_id, &cid).await?;
+        let run = runtime::lock_run_in_tx(&mut tx, &request.run_id, cid).await?;
         if let Some(tool) =
             runtime::lock_tool_call_in_tx(&mut tx, &run, &request.sdk_tool_call_id).await?
             && tool.fingerprint

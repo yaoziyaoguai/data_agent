@@ -11,6 +11,9 @@ fn shared_client() -> Option<&'static reqwest::Client> {
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(5))
+                .pool_max_idle_per_host(32)
+                .pool_idle_timeout(Duration::from_secs(90))
+                .tcp_nodelay(true)
                 .build()
                 .ok()
         })
@@ -48,7 +51,11 @@ async fn call_limited(path: &str, input: &Value, limit: Option<usize>) -> Result
         {
             return Err(Error::new("request_too_large"));
         }
-        let mut bytes = Vec::new();
+        let mut bytes = response
+            .content_length()
+            .and_then(|length| usize::try_from(length).ok())
+            .map(Vec::with_capacity)
+            .unwrap_or_default();
         while let Some(chunk) = response
             .chunk()
             .await

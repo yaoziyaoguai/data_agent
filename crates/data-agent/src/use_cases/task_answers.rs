@@ -406,15 +406,15 @@ pub(super) async fn assert_natural_scope_in_tx(
     Ok(())
 }
 
-pub(super) async fn check_results(
+pub(super) async fn check_results_with_cid(
     pool: &MySqlPool,
     ctx: &AccessContext,
+    cid: &str,
     run_id: &str,
 ) -> Result<super::context_authority::CheckedTextResults> {
-    let cid = runtime::locate_run(pool, run_id).await?;
     let mut tx = AppTx::begin(pool).await?;
-    conversations::lock_conversation_in_tx(&mut tx, ctx, &cid).await?;
-    let run = runtime::lock_run_in_tx(&mut tx, run_id, &cid).await?;
+    conversations::assert_readable_in_tx(&mut tx, ctx, cid).await?;
+    let run = runtime::lock_run_in_tx(&mut tx, run_id, cid).await?;
     let mut authorities: Vec<Value> = runtime::read_answer_handoffs_in_tx(&mut tx, &run)
         .await?
         .into_iter()
@@ -430,9 +430,20 @@ pub(super) async fn check_results(
             authorities.push(authority.clone());
         }
     }
+    let mut keys = std::collections::BTreeSet::new();
+    for snapshot in &authorities {
+        keys.extend(super::context_authority::result_keys(snapshot, false)?);
+    }
+    if keys.is_empty() {
+        tx.commit().await?;
+        return Ok(super::context_authority::CheckedTextResults::default());
+    }
+    let keys: Vec<_> = keys.into_iter().collect();
+    let local =
+        super::query_workflow::check_local_result_authorities_in_tx(&mut tx, ctx, &keys).await?;
     tx.commit().await?;
     let mut checked = super::context_authority::CheckedTextResults::default();
-    checked.include(pool, ctx, &authorities, false).await?;
+    checked.finish_with_local(ctx, local, false).await?;
     Ok(checked)
 }
 

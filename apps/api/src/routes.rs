@@ -126,15 +126,23 @@ pub(crate) async fn user(state: &State, headers: &HeaderMap) -> Result<AccessCon
         table_access: None,
     })
 }
+pub(crate) async fn internal_run_context(
+    state: &State,
+    headers: &HeaderMap,
+    run: &str,
+) -> Result<use_cases::deliver_run::RunContext, Error> {
+    if bearer(headers) != Some(state.internal_token.as_str()) {
+        return Err(Error::new("unauthenticated"));
+    }
+    use_cases::deliver_run::run_context(&state.pool, run).await
+}
+
 pub(crate) async fn internal_for_run(
     state: &State,
     headers: &HeaderMap,
     run: &str,
 ) -> Result<AccessContext, Error> {
-    if bearer(headers) != Some(state.internal_token.as_str()) {
-        return Err(Error::new("unauthenticated"));
-    }
-    use_cases::deliver_run::context_for_run(&state.pool, run).await
+    Ok(internal_run_context(state, headers, run).await?.context)
 }
 
 pub(crate) async fn semantic_user(
@@ -311,53 +319,67 @@ pub async fn register(
     headers: HeaderMap,
     ContractBody { value: input, .. }: ContractBody<ToolInvocation>,
 ) -> ResponseResult {
-    let context = internal_for_run(&state, &headers, &input.run_id)
+    let run = internal_run_context(&state, &headers, &input.run_id)
         .await
         .map_err(failure)?;
-    use_cases::invoke_tool::register_tool(&state.pool, &context, &input)
-        .await
-        .map_err(failure)
-        .and_then(|value| respond!(OperationReceipt, value))
+    use_cases::invoke_tool::register_tool_with_cid(
+        &state.pool,
+        &run.context,
+        &run.conversation_id,
+        &input,
+    )
+    .await
+    .map_err(failure)
+    .and_then(|value| respond!(OperationReceipt, value))
 }
 pub async fn tool(
     AxumState(state): AxumState<State>,
     headers: HeaderMap,
     ContractBody { value: input, .. }: ContractBody<ToolInvocation>,
 ) -> ResponseResult {
-    let context = internal_for_run(&state, &headers, &input.run_id)
+    let run = internal_run_context(&state, &headers, &input.run_id)
         .await
         .map_err(failure)?;
-    use_cases::invoke_tool::invoke_tool(&state.pool, &context, input)
-        .await
-        .map_err(failure)
-        .and_then(|value| respond!(ToolOutcome, value))
+    use_cases::invoke_tool::invoke_tool_with_cid(
+        &state.pool,
+        &run.context,
+        &run.conversation_id,
+        input,
+    )
+    .await
+    .map_err(failure)
+    .and_then(|value| respond!(ToolOutcome, value))
 }
 pub async fn output(
     AxumState(state): AxumState<State>,
     headers: HeaderMap,
     ContractBody { value: input, .. }: ContractBody<AppendOutput>,
 ) -> ResponseResult {
-    let context = internal_for_run(&state, &headers, &input.run_id)
+    let run = internal_run_context(&state, &headers, &input.run_id)
         .await
         .map_err(failure)?;
-    use_cases::finish_run::append_output(&state.pool, &context, input)
-        .await
-        .map_err(failure)
-        .and_then(|value| respond!(OutputReceipt, value))
+    use_cases::finish_run::append_output_with_cid(
+        &state.pool,
+        &run.context,
+        &run.conversation_id,
+        input,
+    )
+    .await
+    .map_err(failure)
+    .and_then(|value| respond!(OutputReceipt, value))
 }
 pub async fn finish(
     AxumState(state): AxumState<State>,
     headers: HeaderMap,
     ContractBody { value: input, .. }: ContractBody<FinishRun>,
 ) -> ResponseResult {
-    let context = use_cases::knowledge::catalog_context(
-        &internal_for_run(&state, &headers, &input.run_id)
-            .await
-            .map_err(failure)?,
-    )
-    .await
-    .map_err(failure)?;
-    use_cases::finish_run::finish_run(&state.pool, &context, input)
+    let run = internal_run_context(&state, &headers, &input.run_id)
+        .await
+        .map_err(failure)?;
+    let context = use_cases::knowledge::catalog_context(&run.context)
+        .await
+        .map_err(failure)?;
+    use_cases::finish_run::finish_run_with_cid(&state.pool, &context, &run.conversation_id, input)
         .await
         .map_err(failure)
         .and_then(|value| respond!(FinishReceipt, value))
@@ -367,13 +389,18 @@ pub async fn refresh_context(
     headers: HeaderMap,
     ContractBody { value: input, .. }: ContractBody<RefreshRunContext>,
 ) -> ResponseResult {
-    let context = internal_for_run(&state, &headers, &input.run_id)
+    let run = internal_run_context(&state, &headers, &input.run_id)
         .await
         .map_err(failure)?;
-    use_cases::deliver_run::refresh_context(&state.pool, &context, input)
-        .await
-        .map_err(failure)
-        .and_then(|value| respond!(WorkspaceContext, value))
+    use_cases::deliver_run::refresh_context_with_cid(
+        &state.pool,
+        &run.context,
+        &run.conversation_id,
+        input,
+    )
+    .await
+    .map_err(failure)
+    .and_then(|value| respond!(WorkspaceContext, value))
 }
 pub async fn read_checkpoint(
     AxumState(state): AxumState<State>,
@@ -516,6 +543,23 @@ pub async fn finalize_model(
         .and_then(|value| respond!(ModelCallReceipt, value))
 }
 
+fn shared_bridge_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(2))
+                .pool_max_idle_per_host(16)
+                .pool_idle_timeout(std::time::Duration::from_secs(90))
+                .tcp_nodelay(true)
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
 pub async fn cancel_run(
     AxumState(state): AxumState<State>,
     headers: HeaderMap,
@@ -537,12 +581,7 @@ pub async fn cancel_run(
         if !data_agent::upstream::http_allowed(&parsed).map_err(failure)? {
             return Err(failure(Error::new("invalid_input")));
         }
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(2))
-            .build()
-            .map_err(|_| failure(Error::new("unavailable")))?;
+        let client = shared_bridge_client().ok_or_else(|| failure(Error::new("unavailable")))?;
         let notification = client
             .post(format!("{url}/cancel-run"))
             .bearer_auth(state.internal_token.as_str())

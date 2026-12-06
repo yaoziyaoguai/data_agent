@@ -1,5 +1,5 @@
 use crate::{
-    modules::{access, conversations, jobs, queries, runtime},
+    modules::{access, conversations, jobs, runtime},
     persistence::{AppTx, delivery},
     types::{AccessContext, Error, Result, epoch, fingerprint, id},
 };
@@ -7,6 +7,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::MySqlPool;
 use std::collections::{BTreeSet, HashMap};
+
+pub use super::finish_run::{
+    RunContext, context_for_run, defer_busy_delivery, renew_delivery, run_context,
+};
 
 #[derive(Debug)]
 pub struct PreparedDelivery {
@@ -224,12 +228,7 @@ async fn prepare_delivery(
                 id.to_owned(),
             )
         });
-        let WorkspaceAssets {
-            memories,
-            selected,
-            counts: asset_counts,
-            selected_provenance,
-        } = workspace_assets(
+        let wa = workspace_assets(
             assets,
             &asset_sources,
             &active_source_skills,
@@ -286,36 +285,39 @@ async fn prepare_delivery(
                 .for_each(|task| *task = task_identity(task));
         }
         tasks.truncate(24.max(input_task_ids.len()));
-        let mut visible = json!({"request_clock":message.request_clock,"input_task_ids":input_task_ids,"active_task_ref":active_task_ref,"tasks":tasks,"recent_messages":[],"selected_skills":selected,"memories":memories,"query_observations":observations,"asset_counts":asset_counts});
         // 宿主控制投影只覆盖已落库的等待/澄清事实；普通分析义务仍由模型答案承担。
-        visible["control_delivery"] = Value::Null;
-        visible["frozen_notification_covered"] = json!(false);
-        if !input_task_ids.is_empty() || notification.is_some() {
-            let delivery = super::task_answers::reconnect_control_delivery_in_tx(
-                &mut tx,
-                &context,
-                &conversation,
-                &started_run,
-                &text_results,
-            )
-            .await?;
-            visible["control_delivery"] = delivery.control_delivery.unwrap_or(Value::Null);
-            visible["frozen_notification_covered"] = json!(delivery.frozen_notification_covered);
-        }
-        if let Some(query) = notification {
-            visible["result_notification"] = json!({"query_id":query["id"],"execution_state":query["execution_state"],
-                    "task_ref":{"task_id":query["task_id"],"condition_version":query["condition_version"]}});
-        }
-        crate::modules::retrieval::bound_workspace(&mut visible);
+        let (control_delivery, frozen_notification_covered) =
+            if !input_task_ids.is_empty() || notification.is_some() {
+                let d = super::task_answers::reconnect_control_delivery_in_tx(
+                    &mut tx,
+                    &context,
+                    &conversation,
+                    &started_run,
+                    &text_results,
+                )
+                .await?;
+                (
+                    d.control_delivery.unwrap_or(Value::Null),
+                    d.frozen_notification_covered,
+                )
+            } else {
+                (Value::Null, false)
+            };
+        let mut visible = json!({"request_clock":message.request_clock,"input_task_ids":input_task_ids,"active_task_ref":active_task_ref,"tasks":tasks,"recent_messages":[],"selected_skills":wa.selected,"memories":wa.memories,"query_observations":observations,"asset_counts":wa.counts,"control_delivery":control_delivery,"frozen_notification_covered":frozen_notification_covered});
         // 派发基线：本运行的轮内重投影纪律以键存在为准，任务/版本仅记录当时状态。
         // 原输入只变更范围时保留旧基线，待Pi接回原工具并确认新投影后再推进。
         if !(scope_changed && resume_same_input) {
             snapshot["active_task"] = projection.baseline();
         }
-        observe_previews(&mut snapshot, &visible, &selected_provenance)?;
-        runtime::save_authority_in_tx(&mut tx, &run_id, &snapshot).await?;
-        visible["authority_revision"] = json!(fingerprint(&snapshot));
-        visible["authority_snapshot"] = snapshot;
+        finalize_workspace_in_tx(
+            &mut tx,
+            &run_id,
+            &mut snapshot,
+            &mut visible,
+            notification.as_ref(),
+            &wa.selected_provenance,
+        )
+        .await?;
         workspace_context = Some(visible);
     }
     if let Some(previous) = replaces {
@@ -392,37 +394,47 @@ async fn verify_checkpoint_results(
     for snapshot in authorities {
         result_keys.extend(super::context_authority::result_keys(snapshot, false)?);
     }
-    let ids: BTreeSet<_> = result_keys.iter().map(|(id, _, _)| id.as_str()).collect();
-    let result_heads =
-        delivery::result_heads(pool, context, &ids.into_iter().collect::<Vec<_>>()).await?;
+    let ids: Vec<_> = result_keys
+        .iter()
+        .map(|(id, _, _)| id.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let result_heads = delivery::result_heads(pool, context, &ids).await?;
+    let pairs: Vec<_> = result_keys
+        .iter()
+        .filter(|(id, r, _)| result_heads.get(id).is_some_and(|v| &v.reference == r))
+        .map(|(id, r, _)| (id.clone(), r.clone()))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let verdicts =
+        super::context_authority::check_platform_authorities(&context.user_id, &pairs).await;
     let mut result_proofs = Vec::new();
     for key in result_keys {
-        let (id, reference, historical) = &key;
-        let Some(result) = result_heads
-            .get(id)
-            .filter(|result| &result.reference == reference)
-        else {
+        let Some(result) = result_heads.get(&key.0).filter(|v| v.reference == key.1) else {
             continue;
         };
-        match queries::platform::result_authority(id, &context.user_id, reference).await {
-            Ok(()) => result_proofs.push((key, result.clone())),
-            Err(error) if error.code == "result_expired" && *historical => {
+        match verdicts.get(&(key.0.clone(), key.1.clone())) {
+            Some(Ok(())) => result_proofs.push((key, result.clone())),
+            Some(Err(e)) if e.code == "result_expired" && key.2 => {
                 result_proofs.push((key, result.clone()))
             }
-            Err(error) if matches!(error.code, "outcome_unknown" | "upstream_failed") => {
+            Some(Err(e)) if matches!(e.code, "outcome_unknown" | "upstream_failed") => {
                 // 交付前只读查证尚未完成，原作业及账本可以等待平台恢复。
                 return Err(Error::new("source_unavailable"));
             }
-            Err(error)
+            Some(Err(e))
                 if matches!(
-                    error.code,
+                    e.code,
                     "result_expired"
                         | "result_unavailable"
                         | "forbidden"
                         | "not_available"
                         | "invalid_evidence"
                 ) => {}
-            Err(error) => return Err(error),
+            Some(Err(e)) => return Err(Error::new(e.code)),
+            None => {}
         }
     }
     Ok(result_proofs)
@@ -440,51 +452,6 @@ fn available_results(
         );
     }
     results
-}
-
-pub async fn defer_busy_delivery(
-    pool: &MySqlPool,
-    context: &AccessContext,
-    run_id: &str,
-    lease: u64,
-) -> Result<()> {
-    let cid = runtime::locate_run(pool, run_id).await?;
-    let mut tx = AppTx::begin(pool).await?;
-    let conversation = conversations::lock_conversation_in_tx(&mut tx, context, &cid).await?;
-    conversations::assert_turn_in_tx(&tx, &conversation, run_id, lease)?;
-    let run = runtime::lock_run_in_tx(&mut tx, run_id, &cid).await?;
-    runtime::interrupt_run_in_tx(&mut tx, &run).await?;
-    conversations::release_turn_in_tx(&mut tx, &conversation, run_id, lease).await?;
-    jobs::defer_unaccepted_in_tx(&mut tx, &run.job_id, run.job_lease_epoch).await?;
-    tx.commit().await
-}
-
-pub async fn context_for_run(pool: &MySqlPool, run_id: &str) -> Result<AccessContext> {
-    let cid = runtime::locate_run(pool, run_id).await?;
-    let location = conversations::locate_conversation(pool, &cid).await?;
-    let message_id = runtime::locate_run_message(pool, run_id).await?;
-    let request_id = conversations::locate_message_request(pool, &message_id).await?;
-    Ok(AccessContext {
-        user_id: location.owner_id,
-        space_id: location.space_id,
-        request_id,
-        table_access: None,
-    })
-}
-pub async fn renew_delivery(
-    pool: &MySqlPool,
-    context: &AccessContext,
-    run_id: &str,
-    lease: u64,
-    ttl_ms: u32,
-) -> Result<()> {
-    let cid = runtime::locate_run(pool, run_id).await?;
-    let mut tx = AppTx::begin(pool).await?;
-    let conversation = conversations::lock_conversation_in_tx(&mut tx, context, &cid).await?;
-    conversations::renew_turn_in_tx(&mut tx, &conversation, run_id, lease, ttl_ms).await?;
-    let run = runtime::lock_run_in_tx(&mut tx, run_id, &cid).await?;
-    jobs::renew_lease_in_tx(&mut tx, &run.job_id, run.job_lease_epoch, ttl_ms).await?;
-    tx.commit().await
 }
 
 fn delivery_failure_code(code: &str) -> Value {
@@ -535,19 +502,29 @@ pub async fn refresh_context(
     ctx: &AccessContext,
     input: crate::contracts::generated::RefreshRunContext,
 ) -> Result<Value> {
-    let ctx = &super::knowledge::catalog_context(ctx).await?;
     let cid = runtime::locate_run(pool, &input.run_id).await?;
-    let checked = super::task_answers::check_results(pool, ctx, &input.run_id).await?;
-    let authorities = delivery::selected_skill_provenance(pool, ctx, &cid)
+    refresh_context_with_cid(pool, ctx, &cid, input).await
+}
+
+pub async fn refresh_context_with_cid(
+    pool: &MySqlPool,
+    ctx: &AccessContext,
+    cid: &str,
+    input: crate::contracts::generated::RefreshRunContext,
+) -> Result<Value> {
+    let ctx = &super::knowledge::catalog_context(ctx).await?;
+    let checked =
+        super::task_answers::check_results_with_cid(pool, ctx, cid, &input.run_id).await?;
+    let authorities = delivery::selected_skill_provenance(pool, ctx, cid)
         .await?
         .iter()
         .map(super::personal_assets::skill_authority)
         .collect::<Result<Vec<_>>>()?;
     let result_proofs = verify_checkpoint_results(pool, ctx, &authorities).await?;
     let mut tx = AppTx::begin(pool).await?;
-    let conv = conversations::lock_conversation_in_tx(&mut tx, ctx, &cid).await?;
+    let conv = conversations::lock_conversation_in_tx(&mut tx, ctx, cid).await?;
     conversations::assert_turn_in_tx(&tx, &conv, &input.run_id, epoch(&input.lease_epoch)?)?;
-    let run = runtime::lock_run_in_tx(&mut tx, &input.run_id, &cid).await?;
+    let run = runtime::lock_run_in_tx(&mut tx, &input.run_id, cid).await?;
     if run.state != "running" {
         return Err(Error::new("lease_lost"));
     }
@@ -582,19 +559,14 @@ pub async fn refresh_context(
         None,
         result_proofs
             .iter()
-            .flat_map(|(_, result)| result.objects.iter().map(String::as_str)),
+            .flat_map(|(_, r)| r.objects.iter().map(String::as_str)),
     )
     .await?;
     // 仅实际来源集合改变时，Pi 从同一会话的新分支接续，不再采用旧分支材料。
     let mut snapshot = super::context_authority::empty();
     snapshot["active_skill_reads"] = json!([]);
     let text_results = available_results(&result_proofs, &asset_sources);
-    let WorkspaceAssets {
-        memories,
-        selected,
-        counts: asset_counts,
-        selected_provenance,
-    } = workspace_assets(
+    let wa = workspace_assets(
         assets,
         &asset_sources,
         &active_source_skills,
@@ -612,36 +584,44 @@ pub async fn refresh_context(
     }
     active.extend(others);
     active.truncate(24.max(input_tasks.len()));
-    let visible_tasks = active;
-    let mut visible = json!({"request_clock":message.request_clock,"input_task_ids":input_tasks,
-        "active_task_ref":baseline,"tasks":visible_tasks,"recent_messages":[],
-        "selected_skills":selected,"memories":memories,"query_observations":observations,
-        "asset_counts":asset_counts});
     let delivery =
         super::task_answers::reconnect_control_delivery_in_tx(&mut tx, ctx, &conv, &run, &checked)
             .await?;
-    visible["control_delivery"] = delivery.control_delivery.unwrap_or(Value::Null);
-    visible["frozen_notification_covered"] = json!(delivery.frozen_notification_covered);
-    if let Some(query) = notification {
-        visible["result_notification"] = json!({"query_id":query["id"],"execution_state":query["execution_state"],
-            "task_ref":{"task_id":query["task_id"],"condition_version":query["condition_version"]}});
-    }
-    crate::modules::retrieval::bound_workspace(&mut visible);
-    observe_previews(&mut snapshot, &visible, &selected_provenance)?;
+    let mut visible = json!({"request_clock":message.request_clock,"input_task_ids":input_tasks,"active_task_ref":baseline,"tasks":active,"recent_messages":[],"selected_skills":wa.selected,"memories":wa.memories,"query_observations":observations,"asset_counts":wa.counts,"control_delivery":delivery.control_delivery.unwrap_or(Value::Null),"frozen_notification_covered":delivery.frozen_notification_covered});
     snapshot["active_task"] = baseline;
-    runtime::save_authority_in_tx(&mut tx, &run.id, &snapshot).await?;
-    runtime::save_checkpoint_in_tx(
+    finalize_workspace_in_tx(
         &mut tx,
-        &run,
-        &serde_json::to_value(&input.checkpoint)
-            .map_err(|_| crate::types::Error::new("unavailable"))?,
+        &run.id,
+        &mut snapshot,
+        &mut visible,
+        notification.as_ref(),
+        &wa.selected_provenance,
     )
     .await?;
-    visible["authority_revision"] = json!(fingerprint(&snapshot));
-    visible["authority_snapshot"] = snapshot;
+    let cp = serde_json::to_value(&input.checkpoint).map_err(|_| Error::new("unavailable"))?;
+    runtime::save_checkpoint_in_tx(&mut tx, &run, &cp).await?;
     crate::contracts::validate("WorkspaceContext", &visible)?;
     tx.commit().await?;
     Ok(visible)
+}
+
+async fn finalize_workspace_in_tx(
+    tx: &mut AppTx<'_>,
+    run_id: &str,
+    snapshot: &mut Value,
+    visible: &mut Value,
+    notification: Option<&Value>,
+    selected_provenance: &HashMap<String, Value>,
+) -> Result<()> {
+    if let Some(query) = notification {
+        visible["result_notification"] = json!({"query_id":query["id"],"execution_state":query["execution_state"],"task_ref":{"task_id":query["task_id"],"condition_version":query["condition_version"]}});
+    }
+    crate::modules::retrieval::bound_workspace(visible);
+    observe_previews(snapshot, visible, selected_provenance)?;
+    runtime::save_authority_in_tx(tx, run_id, snapshot).await?;
+    visible["authority_revision"] = json!(fingerprint(snapshot));
+    visible["authority_snapshot"] = snapshot.clone();
+    Ok(())
 }
 
 fn task_identity(task: &Value) -> Value {
@@ -682,17 +662,15 @@ fn workspace_assets(
     result_proofs: &[ResultProof],
     projection: &super::source_limits::ActiveProjection,
 ) -> Result<WorkspaceAssets> {
-    let mut selected_provenance = HashMap::new();
-    let mut memories = Vec::new();
-    let mut selected = Vec::new();
-    let mut selected_count = 0;
+    let (mut selected_provenance, mut memories, mut selected, mut selected_count) =
+        (HashMap::new(), Vec::new(), Vec::new(), 0);
     for asset in assets {
         let dependencies = super::context_authority::items(&asset["dependencies"]);
-        if !dependencies.iter().all(|reference| {
-            reference["object_id"]
+        if !dependencies.iter().all(|r| {
+            r["object_id"]
                 .as_str()
                 .and_then(|id| sources.get(id))
-                .is_some_and(|source| source["version"] == reference["version"])
+                .is_some_and(|s| s["version"] == r["version"])
         }) {
             continue;
         }
@@ -707,18 +685,23 @@ fn workspace_assets(
             }
             for pair in ancestors {
                 let id = pair[0].as_str().ok_or(Error::new("unavailable"))?;
-                if let Some(source) = active_source_skills
+                if let Some(s) = active_source_skills
                     .get(id)
-                    .filter(|source| pair[1] == source["version"])
+                    .filter(|s| pair[1] == s["version"])
                 {
-                    authorized_ancestors.push(source);
+                    authorized_ancestors.push(s);
                 }
             }
             if authorized_ancestors.len() != ancestors.len() {
                 continue;
             }
-            let id = asset["id"].as_str().ok_or(Error::new("unavailable"))?;
-            selected_provenance.insert(id.to_owned(), authority);
+            selected_provenance.insert(
+                asset["id"]
+                    .as_str()
+                    .ok_or(Error::new("unavailable"))?
+                    .to_owned(),
+                authority,
+            );
         }
         let is_memory = asset["kind"] == "memory";
         // 选用事实与实际交付预览分开，限源过滤后仍保留合法选用计数。
@@ -729,22 +712,22 @@ fn workspace_assets(
         if let Some(gate) = &projection.gate {
             let in_scope = dependencies
                 .iter()
-                .chain(authorized_ancestors.into_iter().flat_map(|ancestor| {
-                    super::context_authority::items(&ancestor["dependencies"])
-                }))
-                .try_fold(!dependencies.is_empty(), |visible, reference| {
-                    let id = reference["object_id"]
-                        .as_str()
-                        .ok_or(Error::new("unavailable"))?;
+                .chain(
+                    authorized_ancestors
+                        .into_iter()
+                        .flat_map(|a| super::context_authority::items(&a["dependencies"])),
+                )
+                .try_fold(!dependencies.is_empty(), |visible, r| {
+                    let id = r["object_id"].as_str().ok_or(Error::new("unavailable"))?;
                     let object = sources.get(id).ok_or(Error::new("unavailable"))?;
                     Ok::<_, Error>(visible && gate.allows_object(object)?)
                 })?;
             if !in_scope
-                || !query_sources.iter().all(|pair| {
-                    result_proofs.iter().any(|((id, reference, _), result)| {
-                        pair[0] == id.as_str()
-                            && pair[1] == reference.as_str()
-                            && gate.allows_delivery_result(result, sources)
+                || !query_sources.iter().all(|p| {
+                    result_proofs.iter().any(|((id, r, _), res)| {
+                        p[0] == id.as_str()
+                            && p[1] == r.as_str()
+                            && gate.allows_delivery_result(res, sources)
                     })
                 })
             {

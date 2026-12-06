@@ -13,13 +13,20 @@ pub async fn task_waiting_phase_in_tx(
     task: &str,
     version: u64,
 ) -> Result<Option<&'static str>> {
-    let awaiting:i64=sqlx::query_scalar("SELECT COUNT(*) FROM query_requests WHERE task_id=? AND condition_version=? AND execution_state='not_submitted' AND confirmation_state='awaiting_confirmation' AND check_state='passed'")
-        .bind(task).bind(version).fetch_one(tx.connection()).await?;
+    // 单次条件聚合同时统计待确认与执行中查询，少一次数据库往返。
+    let (awaiting, running): (i64, i64) = sqlx::query_as(
+        "SELECT \
+         CAST(COALESCE(SUM(execution_state='not_submitted' AND confirmation_state='awaiting_confirmation' AND check_state='passed'),0) AS SIGNED), \
+         CAST(COALESCE(SUM(execution_state IN ('queued','submitting','running','submission_unknown')),0) AS SIGNED) \
+         FROM query_requests WHERE task_id=? AND condition_version=?",
+    )
+    .bind(task)
+    .bind(version)
+    .fetch_one(tx.connection())
+    .await?;
     if awaiting > 0 {
         return Ok(Some("waiting_confirmation"));
     }
-    let running:i64=sqlx::query_scalar("SELECT COUNT(*) FROM query_requests WHERE task_id=? AND condition_version=? AND execution_state IN ('queued','submitting','running','submission_unknown')")
-        .bind(task).bind(version).fetch_one(tx.connection()).await?;
     Ok(if running > 0 {
         Some("waiting_query")
     } else {

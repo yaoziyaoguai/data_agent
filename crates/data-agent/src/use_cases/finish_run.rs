@@ -8,6 +8,65 @@ use serde_json::{Value, json};
 use sqlx::MySqlPool;
 use std::collections::BTreeSet;
 
+pub struct RunContext {
+    pub context: AccessContext,
+    pub conversation_id: String,
+    pub message_id: String,
+}
+
+pub async fn run_context(pool: &MySqlPool, run_id: &str) -> Result<RunContext> {
+    let (cid, message_id) = runtime::locate_run_binding(pool, run_id).await?;
+    let (loc, request_id) =
+        conversations::locate_conversation_request(pool, &cid, &message_id).await?;
+    Ok(RunContext {
+        context: AccessContext {
+            user_id: loc.owner_id,
+            space_id: loc.space_id,
+            request_id,
+            table_access: None,
+        },
+        conversation_id: cid,
+        message_id,
+    })
+}
+
+pub async fn context_for_run(pool: &MySqlPool, run_id: &str) -> Result<AccessContext> {
+    Ok(run_context(pool, run_id).await?.context)
+}
+
+pub async fn defer_busy_delivery(
+    pool: &MySqlPool,
+    context: &AccessContext,
+    run_id: &str,
+    lease: u64,
+) -> Result<()> {
+    let cid = runtime::locate_run(pool, run_id).await?;
+    let mut tx = AppTx::begin(pool).await?;
+    let conversation = conversations::lock_conversation_in_tx(&mut tx, context, &cid).await?;
+    conversations::assert_turn_in_tx(&tx, &conversation, run_id, lease)?;
+    let run = runtime::lock_run_in_tx(&mut tx, run_id, &cid).await?;
+    runtime::interrupt_run_in_tx(&mut tx, &run).await?;
+    conversations::release_turn_in_tx(&mut tx, &conversation, run_id, lease).await?;
+    jobs::defer_unaccepted_in_tx(&mut tx, &run.job_id, run.job_lease_epoch).await?;
+    tx.commit().await
+}
+
+pub async fn renew_delivery(
+    pool: &MySqlPool,
+    context: &AccessContext,
+    run_id: &str,
+    lease: u64,
+    ttl_ms: u32,
+) -> Result<()> {
+    let cid = runtime::locate_run(pool, run_id).await?;
+    let mut tx = AppTx::begin(pool).await?;
+    let conversation = conversations::lock_conversation_in_tx(&mut tx, context, &cid).await?;
+    conversations::renew_turn_in_tx(&mut tx, &conversation, run_id, lease, ttl_ms).await?;
+    let run = runtime::lock_run_in_tx(&mut tx, run_id, &cid).await?;
+    jobs::renew_lease_in_tx(&mut tx, &run.job_id, run.job_lease_epoch, ttl_ms).await?;
+    tx.commit().await
+}
+
 fn completed_receipt(
     run: &runtime::LockedRun,
     input: &FinishRun,
@@ -28,15 +87,24 @@ pub async fn append_output(
     input: AppendOutput,
 ) -> Result<Value> {
     let cid = runtime::locate_run(pool, &input.run_id).await?;
+    append_output_with_cid(pool, context, &cid, input).await
+}
+
+pub async fn append_output_with_cid(
+    pool: &MySqlPool,
+    context: &AccessContext,
+    cid: &str,
+    input: AppendOutput,
+) -> Result<Value> {
     let mut tx = AppTx::begin(pool).await?;
-    let conversation = conversations::lock_conversation_in_tx(&mut tx, context, &cid).await?;
+    let conversation = conversations::lock_conversation_in_tx(&mut tx, context, cid).await?;
     conversations::assert_turn_in_tx(
         &tx,
         &conversation,
         &input.run_id,
         epoch(&input.lease_epoch)?,
     )?;
-    let run = runtime::lock_run_in_tx(&mut tx, &input.run_id, &cid).await?;
+    let run = runtime::lock_run_in_tx(&mut tx, &input.run_id, cid).await?;
     if run.state != "running" {
         return Err(Error::new("lease_lost"));
     }
@@ -98,9 +166,18 @@ pub async fn finish_run(
     input: FinishRun,
 ) -> Result<Value> {
     let cid = runtime::locate_run(pool, &input.run_id).await?;
+    finish_run_with_cid(pool, context, &cid, input).await
+}
+
+pub async fn finish_run_with_cid(
+    pool: &MySqlPool,
+    context: &AccessContext,
+    cid: &str,
+    input: FinishRun,
+) -> Result<Value> {
     let mut tx = AppTx::begin(pool).await?;
-    let mut conversation = conversations::lock_conversation_in_tx(&mut tx, context, &cid).await?;
-    let mut run = runtime::lock_run_in_tx(&mut tx, &input.run_id, &cid).await?;
+    let mut conversation = conversations::lock_conversation_in_tx(&mut tx, context, cid).await?;
+    let mut run = runtime::lock_run_in_tx(&mut tx, &input.run_id, cid).await?;
     let fp = fingerprint(
         &serde_json::to_value(&input).map_err(|_| crate::types::Error::new("unavailable"))?,
     );
@@ -184,8 +261,8 @@ pub async fn finish_run(
             return Err(Error::new("unavailable"));
         }
         tx = AppTx::begin(pool).await?;
-        conversation = conversations::lock_conversation_in_tx(&mut tx, context, &cid).await?;
-        run = runtime::lock_run_in_tx(&mut tx, &input.run_id, &cid).await?;
+        conversation = conversations::lock_conversation_in_tx(&mut tx, context, cid).await?;
+        run = runtime::lock_run_in_tx(&mut tx, &input.run_id, cid).await?;
         if let Some(receipt) = completed_receipt(&run, &input, &fp)? {
             tx.commit().await?;
             return Ok(receipt);
@@ -209,7 +286,7 @@ pub async fn finish_run(
             super::personal_assets::read_skill_authority_in_tx(
                 &mut tx,
                 context,
-                &cid,
+                cid,
                 &run.recovery_chain_id,
                 Some(&run.id),
             )
@@ -222,7 +299,7 @@ pub async fn finish_run(
     let checked_answer = if bound_answer || delivered_results.is_some() || read_skills.is_some() {
         tx.commit().await?;
         let mut checked = if bound_answer {
-            super::task_answers::check_results(pool, context, &input.run_id).await?
+            super::task_answers::check_results_with_cid(pool, context, cid, &input.run_id).await?
         } else {
             super::context_authority::CheckedTextResults::default()
         };
@@ -235,8 +312,8 @@ pub async fn finish_run(
             }
         }
         tx = AppTx::begin(pool).await?;
-        conversation = conversations::lock_conversation_in_tx(&mut tx, context, &cid).await?;
-        run = runtime::lock_run_in_tx(&mut tx, &input.run_id, &cid).await?;
+        conversation = conversations::lock_conversation_in_tx(&mut tx, context, cid).await?;
+        run = runtime::lock_run_in_tx(&mut tx, &input.run_id, cid).await?;
         if let Some(receipt) = completed_receipt(&run, &input, &fp)? {
             tx.commit().await?;
             return Ok(receipt);
@@ -419,7 +496,7 @@ pub async fn finish_run(
         // 旧answer_sdk单份与rendered单份同属无parts提交，沿用同一范围门，不只豁免旧回执。
         if input.answer_parts.is_none()
             && input.control_delivery_ref.is_none()
-            && conversations::result_query_for_message_in_tx(&mut tx, &cid, &run.message_id)
+            && conversations::result_query_for_message_in_tx(&mut tx, cid, &run.message_id)
                 .await?
                 .is_none()
         {
@@ -433,7 +510,7 @@ pub async fn finish_run(
                 })
                 .collect::<Result<_>>()?
         } else if let Some(query_id) =
-            conversations::result_query_for_message_in_tx(&mut tx, &cid, &run.message_id).await?
+            conversations::result_query_for_message_in_tx(&mut tx, cid, &run.message_id).await?
         {
             // 宿主结果唤醒的交付只推进原查询版本；route到当前任务不能把旧结果升级为新答案。
             vec![queries::read_in_tx(&mut tx, context, &query_id).await?]
@@ -457,7 +534,7 @@ pub async fn finish_run(
         {
             refs.push(reference);
         }
-        analysis::lock_tasks_in_tx(&mut tx, &cid).await?;
+        analysis::lock_tasks_in_tx(&mut tx, cid).await?;
         // 仅控制确认不结清分析：未被冻结正文解释的任务只推进等待相位，
         // 分析完成仍由真实交付的分析正文或结果通知推进。
         let frozen_refs: std::collections::BTreeSet<(String, String)> =
@@ -485,7 +562,7 @@ pub async fn finish_run(
                     .as_str()
                     .ok_or(Error::new("invalid_input"))?,
             )?;
-            let task = analysis::read_task_in_tx(&mut tx, &cid, task_id).await?;
+            let task = analysis::read_task_in_tx(&mut tx, cid, task_id).await?;
             // 回答只属于提交时的原条件版本；开放澄清和其他查询仍保留可操作阶段。
             if task["condition_version"] == reference["condition_version"]
                 && task["phase"] != "waiting_clarification"

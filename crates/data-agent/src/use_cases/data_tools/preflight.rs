@@ -8,8 +8,6 @@ pub(super) enum Preflight {
 pub(super) struct PreparedTool {
     pub cid: String,
     pub response_budget: Option<contracts::generated::ResponseBudget>,
-    pub bound_args: Option<Value>,
-    pub legacy_migration: Option<analysis::LegacyDecisionMigration>,
     pub query_resolution: Option<Value>,
     pub text_results: super::super::context_authority::CheckedTextResults,
     pub external: Option<Value>,
@@ -21,30 +19,152 @@ pub(super) struct PreparedTool {
     pub search_selection: Option<SearchSelection>,
     pub search_gate: Option<SourceGate>,
     pub search_stage: Option<super::super::knowledge::ScopedSearchStage>,
+    // read_knowledge / read_source 在首事务内直接解出范围门与任务，省略中间加锁提交事务。
+    pub pre_resolved_read: Option<PreResolvedRead>,
+}
+
+pub(super) struct PreResolvedRead {
+    pub source_gate: Option<SourceGate>,
+    pub evidence_task: Option<(String, u64)>,
+    pub tool_fingerprint: String,
+    pub tool_operation_id: String,
+}
+
+pub(super) async fn prepare_update_task_in_tx(
+    tx: &mut AppTx<'_>,
+    conv: &conversations::LockedConversation,
+    run: &runtime::LockedRun,
+    message: &conversations::Message,
+    args: &Value,
+) -> Result<(Option<Value>, Option<analysis::LegacyDecisionMigration>)> {
+    let cid = conv.id.as_str();
+    let mut bound_args = None;
+    let mut legacy_migration = None;
+    if args["resolved_clarification_ids"]
+        .as_array()
+        .is_some_and(|ids| !ids.is_empty())
+        && !message.user_supplied
+    {
+        return Err(Error::new("invalid_evidence"));
+    }
+    if let Some(request) = args.get("legacy_resolution_migration") {
+        let request: contracts::generated::LegacyResolutionMigration =
+            serde_json::from_value(request.clone()).map_err(|_| Error::new("invalid_input"))?;
+        let mut proofs = Vec::new();
+        let versions = request
+            .links
+            .iter()
+            .filter_map(|link| link.resolution_condition_version.as_deref())
+            .collect::<std::collections::BTreeSet<_>>();
+        for version in versions {
+            let version = epoch(version)?;
+            if let Some(update) =
+                runtime::task_condition_update_in_tx(tx, cid, text(args, "task_id")?, version)
+                    .await?
+            {
+                let original =
+                    conversations::read_message_in_tx(tx, conv, &update.message_id).await?;
+                let verified_adoption = super::super::query_semantics::verified_legacy_adoption(
+                    update.conditions.get("semantic_resolution"),
+                    &original.body,
+                    original.user_supplied,
+                    &original.id,
+                );
+                proofs.push(analysis::LegacyResolutionProof {
+                    condition_version: version,
+                    conditions: update.conditions,
+                    user_supplied: original.user_supplied,
+                    verified_adoption,
+                });
+            }
+        }
+        legacy_migration = Some(analysis::LegacyDecisionMigration {
+            request,
+            proofs,
+            current_message_id: run.message_id.clone(),
+        });
+    }
+    // create完整条件与revise补丁同一采纳纪律：explicit_user绑定本轮真实消息
+    // 或逐字复制同任务已验证原身份；未决状态允许如实记录，随后按条件版本
+    // 阻断草稿保存（needs_clarification不能用省略变unambiguous）。
+    let action = args["action"].as_str().unwrap_or("");
+    let conditions_path = action == "create" || action == "split" || args["task_id"].is_null();
+    let (resolution, task) = if conditions_path {
+        (
+            args["conditions"]
+                .get("semantic_resolution")
+                .filter(|value| !value.is_null()),
+            if action == "split" {
+                args["task_id"].as_str()
+            } else {
+                None
+            },
+        )
+    } else {
+        (
+            args["condition_patch"]["set"]
+                .get("semantic_resolution")
+                .filter(|value| !value.is_null()),
+            args["task_id"].as_str(),
+        )
+    };
+    if let Some(resolution) = resolution {
+        let prior = condition_decision_in_tx(tx, cid, task).await?;
+        let inherited = legacy_migration
+            .as_ref()
+            .and_then(|migration| {
+                migration
+                    .proofs
+                    .iter()
+                    .filter_map(|proof| proof.verified_adoption.as_ref())
+                    .find(|adopted| analysis::same_adoption(adopted, resolution))
+            })
+            .or_else(|| {
+                prior
+                    .as_ref()
+                    .and_then(|revision| revision.body.get("semantic_resolution"))
+            });
+        super::super::query_semantics::validate_condition_resolution(
+            resolution,
+            &message.body,
+            message.user_supplied,
+            &run.message_id,
+            inherited,
+        )?;
+        // 新采纳省略身份：回填本轮真实消息ID后交给持久化，模型无需也无从知道消息ID。
+        if resolution["basis"] == "explicit_user" && resolution["adoption_message_id"].is_null() {
+            let mut bound = args.clone();
+            let target = if conditions_path {
+                &mut bound["conditions"]["semantic_resolution"]
+            } else {
+                &mut bound["condition_patch"]["set"]["semantic_resolution"]
+            };
+            *target = resolution.clone();
+            target["adoption_message_id"] = json!(run.message_id);
+            bound_args = Some(bound);
+        }
+    }
+    Ok((bound_args, legacy_migration))
 }
 
 pub(super) async fn prepare(
     pool: &MySqlPool,
     ctx: &AccessContext,
+    run_binding: (&str, &str),
     input: &Value,
     name: &str,
     args: &Value,
     source_identity_view: bool,
 ) -> Result<Preflight> {
+    let (cid, message_id) = run_binding;
     let response_budget: Option<contracts::generated::ResponseBudget> = input
         .get("response_budget")
         .map(|value| serde_json::from_value(value.clone()).map_err(|_| Error::new("invalid_input")))
         .transpose()?;
-    // 采纳身份宿主绑定：条件写入路径验证通过后，把省略的adoption_message_id
-    // 回填为本轮真实消息身份的完整args克隆；arm持久化用它，apply层幂等指纹
-    // 基于回填后的值，同消息重试指纹一致。
-    let mut bound_args: Option<Value> = None;
-    let mut legacy_migration: Option<analysis::LegacyDecisionMigration> = None;
     let mut query_resolution: Option<Value> = None;
-    let tool_contract_version;
-    let recovery_chain;
+    let mut pre_resolved_read: Option<PreResolvedRead> = None;
     let mut effective_cursor = None;
-    let cid = runtime::locate_run(pool, text(input, "run_id")?).await?;
+    let cid = cid.to_owned();
     let skill_ids = match name {
         "read" => args["path"]
             .as_str()
@@ -68,7 +188,8 @@ pub(super) async fn prepare(
         "update_analysis_task" | "request_query" | "execute_query"
     );
     let mut text_results = if control_tools {
-        super::super::task_answers::check_results(pool, ctx, text(input, "run_id")?).await?
+        super::super::task_answers::check_results_with_cid(pool, ctx, &cid, text(input, "run_id")?)
+            .await?
     } else if !skill_ids.is_empty() || (name == "search_knowledge" && !source_identity_view) {
         super::super::personal_assets::checked_selected_skills(
             pool,
@@ -92,6 +213,36 @@ pub(super) async fn prepare(
             super::super::query_workflow::check_text_results(pool, ctx, &cid, query_id).await?,
         );
     }
+    // 纯库内操作无外部 I/O：跳过多余的预检加锁提交事务，由 execute 单事务原子完成。
+    let pure_in_db = matches!(
+        name,
+        "update_analysis_task"
+            | "read"
+            | "read_conversation"
+            | "read_analysis_task"
+            | "cancel_query"
+            | "propose_semantic_change"
+    );
+    if pure_in_db {
+        return Ok(Preflight::Prepared(Box::new(PreparedTool {
+            cid,
+            response_budget,
+            query_resolution: None,
+            text_results,
+            external: None,
+            extracted_memory: None,
+            memory_candidates: Vec::new(),
+            memory_retrieval: "directory",
+            search_request: None,
+            search_deadline: retrieval::vector::retrieval_deadline(),
+            search_selection: None,
+            search_gate: None,
+            search_stage: None,
+            pre_resolved_read: None,
+        })));
+    }
+    let tool_contract_version;
+    let recovery_chain;
     // 短引用只在本轮已核会话/租约的短事务里展开；原登记参数与指纹保持短引用。
     {
         let (mut tx, mut conv, mut run, mut tool) = lock_tool_call(pool, ctx, input, &cid).await?;
@@ -172,148 +323,49 @@ pub(super) async fn prepare(
         if tool.state == "registered" && tool.execution_started == Some(false) {
             runtime::start_tool_execution_in_tx(&mut tx, &tool).await?;
         }
-        if matches!(name, "request_query" | "update_analysis_task") {
+        if name == "request_query" {
             let message =
                 conversations::read_message_in_tx(&mut tx, &conv, &run.message_id).await?;
-            if name == "request_query" {
-                // 失效旧稿前核对目标条件的决定；最终事务仍核原条件版本和当前权限，
-                // 不对同一不可变版本另作一份采纳判断。
-                let declared =
-                    condition_decision_in_tx(&mut tx, &cid, args["task_id"].as_str()).await?;
-                query_resolution = super::super::query_semantics::draft_for_condition(
-                    args.get("semantic_resolution"),
-                    declared.as_ref(),
-                    &message.body,
-                    message.user_supplied,
-                    &run.message_id,
-                )?;
-            } else {
-                if args["resolved_clarification_ids"]
-                    .as_array()
-                    .is_some_and(|ids| !ids.is_empty())
-                    && !message.user_supplied
-                {
-                    return Err(Error::new("invalid_evidence"));
-                }
-                if let Some(request) = args.get("legacy_resolution_migration") {
-                    let request: contracts::generated::LegacyResolutionMigration =
-                        serde_json::from_value(request.clone())
-                            .map_err(|_| Error::new("invalid_input"))?;
-                    let mut proofs = Vec::new();
-                    let versions = request
-                        .links
-                        .iter()
-                        .filter_map(|link| link.resolution_condition_version.as_deref())
-                        .collect::<std::collections::BTreeSet<_>>();
-                    for version in versions {
-                        let version = epoch(version)?;
-                        if let Some(update) = runtime::task_condition_update_in_tx(
-                            &mut tx,
-                            &cid,
-                            text(args, "task_id")?,
-                            version,
-                        )
-                        .await?
-                        {
-                            let original = conversations::read_message_in_tx(
-                                &mut tx,
-                                &conv,
-                                &update.message_id,
-                            )
-                            .await?;
-                            let verified_adoption =
-                                super::super::query_semantics::verified_legacy_adoption(
-                                    update.conditions.get("semantic_resolution"),
-                                    &original.body,
-                                    original.user_supplied,
-                                    &original.id,
-                                );
-                            proofs.push(analysis::LegacyResolutionProof {
-                                condition_version: version,
-                                conditions: update.conditions,
-                                user_supplied: original.user_supplied,
-                                verified_adoption,
-                            });
-                        }
-                    }
-                    legacy_migration = Some(analysis::LegacyDecisionMigration {
-                        request,
-                        proofs,
-                        current_message_id: run.message_id.clone(),
-                    });
-                }
-                // create完整条件与revise补丁同一采纳纪律：explicit_user绑定本轮真实消息
-                // 或逐字复制同任务已验证原身份；未决状态允许如实记录，随后按条件版本
-                // 阻断草稿保存（needs_clarification不能用省略变unambiguous）。
-                // 分支判定与apply_update一致：create、task_id缺省的等同create及split都
-                // 经完整conditions写入（split复制原任务条件，inherited取原任务声明），
-                // 不看condition_patch是否携带，防止补丁分支漏掉conditions里的采纳声明。
-                let action = args["action"].as_str().unwrap_or("");
-                let conditions_path =
-                    action == "create" || action == "split" || args["task_id"].is_null();
-                let (resolution, task) = if conditions_path {
-                    (
-                        args["conditions"]
-                            .get("semantic_resolution")
-                            .filter(|value| !value.is_null()),
-                        if action == "split" {
-                            args["task_id"].as_str()
-                        } else {
-                            None
-                        },
-                    )
-                } else {
-                    (
-                        args["condition_patch"]["set"]
-                            .get("semantic_resolution")
-                            .filter(|value| !value.is_null()),
-                        args["task_id"].as_str(),
-                    )
-                };
-                if let Some(resolution) = resolution {
-                    let prior = condition_decision_in_tx(&mut tx, &cid, task).await?;
-                    let inherited = legacy_migration
-                        .as_ref()
-                        .and_then(|migration| {
-                            migration
-                                .proofs
-                                .iter()
-                                .filter_map(|proof| proof.verified_adoption.as_ref())
-                                .find(|adopted| analysis::same_adoption(adopted, resolution))
-                        })
-                        .or_else(|| {
-                            prior
-                                .as_ref()
-                                .and_then(|revision| revision.body.get("semantic_resolution"))
-                        });
-                    super::super::query_semantics::validate_condition_resolution(
-                        resolution,
-                        &message.body,
-                        message.user_supplied,
-                        &run.message_id,
-                        inherited,
-                    )?;
-                    // 新采纳省略身份：回填本轮真实消息ID后交给持久化，模型无需
-                    // 也无从知道消息ID；验证已核对引用确为本轮完整原话。
-                    if resolution["basis"] == "explicit_user"
-                        && resolution["adoption_message_id"].is_null()
-                    {
-                        let mut bound = args.clone();
-                        let target = if conditions_path {
-                            &mut bound["conditions"]["semantic_resolution"]
-                        } else {
-                            &mut bound["condition_patch"]["set"]["semantic_resolution"]
-                        };
-                        *target = resolution.clone();
-                        target["adoption_message_id"] = json!(run.message_id);
-                        bound_args = Some(bound);
-                    }
-                }
+            // 失效旧稿前核对目标条件的决定；最终事务仍核原条件版本和当前权限，
+            // 不对同一不可变版本另作一份采纳判断。
+            let declared =
+                condition_decision_in_tx(&mut tx, &cid, args["task_id"].as_str()).await?;
+            query_resolution = super::super::query_semantics::draft_for_condition(
+                args.get("semantic_resolution"),
+                declared.as_ref(),
+                &message.body,
+                message.user_supplied,
+                &run.message_id,
+            )?;
+        } else if matches!(name, "read_knowledge" | "read_source") {
+            if run.state != "running" {
+                return Err(Error::new("lease_lost"));
             }
+            let source_gate =
+                super::super::source_limits::resolve_in_tx(&mut tx, &conv, &run.message_id).await?;
+            let reference = args
+                .get("task_ref")
+                .filter(|value| !value.is_null())
+                .map(|value| {
+                    serde::Deserialize::deserialize(value).map_err(|_| Error::new("invalid_input"))
+                })
+                .transpose()?;
+            let evidence_task = super::super::evidence_delivery::current_task_in_tx(
+                &mut tx,
+                &conv,
+                reference.as_ref(),
+            )
+            .await?;
+            pre_resolved_read = Some(PreResolvedRead {
+                source_gate,
+                evidence_task,
+                tool_fingerprint: tool.fingerprint.clone(),
+                tool_operation_id: tool.operation_id.clone(),
+            });
         }
         tx.commit().await?;
     }
-    if matches!(name, "request_query" | "validate_sql") {
+    if name == "request_query" {
         let mut tx = AppTx::begin(pool).await?;
         let conv = conversations::lock_conversation_in_tx(&mut tx, ctx, &cid).await?;
         conversations::assert_turn_in_tx(
@@ -396,41 +448,23 @@ pub(super) async fn prepare(
             None
         }
         "get_query" => {
-            let qid = text(args, "query_id")?;
-            let q = super::super::query_workflow::read(pool, ctx, qid).await?;
-            if q["execution_state"] == "succeeded" {
-                let mut tx = AppTx::begin(pool).await?;
-                let conv = conversations::lock_conversation_in_tx(&mut tx, ctx, &cid).await?;
-                conversations::assert_turn_in_tx(
-                    &tx,
-                    &conv,
-                    text(input, "run_id")?,
-                    epoch(text(input, "lease_epoch")?)?,
-                )?;
-                let run = runtime::lock_run_in_tx(&mut tx, text(input, "run_id")?, &cid).await?;
-                let defer_results =
-                    queries::is_confirmation_message_in_tx(&mut tx, ctx, qid, &run.message_id)
-                        .await?;
-                tx.commit().await?;
-                if defer_results {
-                    None
-                } else {
-                    match super::super::query_workflow::agent_results(pool, ctx, qid, args).await {
-                        Ok(v) => Some(v),
-                        Err(error) if error.code == "forbidden" => return Err(error),
-                        Err(e) => Some(json!({"error":e.code})),
-                    }
-                }
-            } else {
-                None
-            }
+            super::super::query_workflow::agent_results_for_tool(
+                pool,
+                ctx,
+                &cid,
+                text(args, "query_id")?,
+                message_id,
+                args,
+                &mut text_results,
+            )
+            .await?
         }
         "present_analysis_answer" => Some(
             super::super::analysis_answers::present(
                 pool,
                 ctx,
                 &cid,
-                &runtime::locate_run_message(pool, text(input, "run_id")?).await?,
+                message_id,
                 args,
                 &mut text_results,
             )
@@ -441,7 +475,7 @@ pub(super) async fn prepare(
                 pool,
                 ctx,
                 &cid,
-                &runtime::locate_run_message(pool, text(input, "run_id")?).await?,
+                message_id,
                 args,
                 &mut text_results,
             )
@@ -452,7 +486,7 @@ pub(super) async fn prepare(
                 pool,
                 ctx,
                 &cid,
-                &runtime::locate_run_message(pool, text(input, "run_id")?).await?,
+                message_id,
                 args,
                 &mut text_results,
             )
@@ -485,11 +519,7 @@ pub(super) async fn prepare(
                     pool,
                     ctx,
                     &cid,
-                    (
-                        &runtime::locate_run_message(pool, run_id).await?,
-                        &recovery_chain,
-                        run_id,
-                    ),
+                    (message_id, &recovery_chain, run_id),
                     args,
                     &mut text_results,
                 )
@@ -523,64 +553,63 @@ pub(super) async fn prepare(
     let search_deadline = retrieval::vector::retrieval_deadline();
     // 普通召回把空间、启停、硬范围与来源门换算为通道允许集。精读只准备任务与门，
     // 在锁外按已选对象和版本核定原文。最终裁决仍使用提交事务内的当前权限。
-    let (search_selection, source_selection_gate, allowed_records) = if name == "search_knowledge"
-        && !source_identity_view
-    {
-        match tokio::time::timeout_at(search_deadline, async {
-            let message = runtime::locate_run_message(pool, text(input, "run_id")?).await?;
-            let mut tx = AppTx::begin(pool).await?;
-            let conv = conversations::lock_conversation_in_tx(&mut tx, ctx, &cid).await?;
-            let active = if let Some(request) = &search_request {
-                super::super::evidence_delivery::current_task_in_tx(
-                    &mut tx,
-                    &conv,
-                    request.task_ref.as_ref(),
-                )
-                .await?
-            } else {
-                None
-            };
-            let gate = super::super::source_limits::resolve_in_tx(&mut tx, &conv, &message).await?;
-            tx.commit().await?;
-            let records = if source_selection.is_some() {
-                None
-            } else {
-                let mut read = AppTx::begin(pool).await?;
-                let records = super::super::source_limits::allowed_records_in_tx(
-                    &mut read,
-                    ctx,
-                    gate.as_ref(),
-                    &scope,
-                )
-                .await?;
-                read.commit().await?;
-                Some(records)
-            };
-            let selection = search_request.as_ref().map(|request| {
-                let scope = match &records {
-                    Some(records) => SearchScope::Recall(records),
-                    None => SearchScope::Selected(gate.as_ref()),
+    let (search_selection, source_selection_gate, allowed_records) =
+        if name == "search_knowledge" && !source_identity_view {
+            match tokio::time::timeout_at(search_deadline, async {
+                let mut tx = AppTx::begin(pool).await?;
+                let conv = conversations::lock_conversation_in_tx(&mut tx, ctx, &cid).await?;
+                let active = if let Some(request) = &search_request {
+                    super::super::evidence_delivery::current_task_in_tx(
+                        &mut tx,
+                        &conv,
+                        request.task_ref.as_ref(),
+                    )
+                    .await?
+                } else {
+                    None
                 };
-                SearchSelection::new(ctx, request, active, scope)
-            });
-            Ok::<_, Error>((selection, gate, records))
-        })
-        .await
-        {
-            Ok(prepared) => prepared?,
-            Err(_) if source_selection.is_some() => return Err(Error::new("unavailable")),
-            Err(_) => (
-                None,
-                None,
-                Some(retrieval::vector::AllowedRecords {
-                    knowledge_ids: Vec::new(),
-                    sources: Vec::new(),
-                }),
-            ),
-        }
-    } else {
-        (None, None, None)
-    };
+                let gate =
+                    super::super::source_limits::resolve_in_tx(&mut tx, &conv, message_id).await?;
+                tx.commit().await?;
+                let records = if source_selection.is_some() {
+                    None
+                } else {
+                    let mut read = AppTx::begin(pool).await?;
+                    let records = super::super::source_limits::allowed_records_in_tx(
+                        &mut read,
+                        ctx,
+                        gate.as_ref(),
+                        &scope,
+                    )
+                    .await?;
+                    read.commit().await?;
+                    Some(records)
+                };
+                let selection = search_request.as_ref().map(|request| {
+                    let scope = match &records {
+                        Some(records) => SearchScope::Recall(records),
+                        None => SearchScope::Selected(gate.as_ref()),
+                    };
+                    SearchSelection::new(ctx, request, active, scope)
+                });
+                Ok::<_, Error>((selection, gate, records))
+            })
+            .await
+            {
+                Ok(prepared) => prepared?,
+                Err(_) if source_selection.is_some() => return Err(Error::new("unavailable")),
+                Err(_) => (
+                    None,
+                    None,
+                    Some(retrieval::vector::AllowedRecords {
+                        knowledge_ids: Vec::new(),
+                        sources: Vec::new(),
+                    }),
+                ),
+            }
+        } else {
+            (None, None, None)
+        };
     let continuation = search_request
         .as_ref()
         .and_then(|request| request.cursor.as_deref())
@@ -678,8 +707,6 @@ pub(super) async fn prepare(
     Ok(Preflight::Prepared(Box::new(PreparedTool {
         cid,
         response_budget,
-        bound_args,
-        legacy_migration,
         query_resolution,
         text_results,
         external,
@@ -691,6 +718,7 @@ pub(super) async fn prepare(
         search_selection,
         search_gate: source_selection_gate,
         search_stage,
+        pre_resolved_read,
     })))
 }
 

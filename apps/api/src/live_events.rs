@@ -20,11 +20,11 @@ use std::{
     collections::{HashMap, HashSet},
     convert::Infallible,
     future::pending,
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex as SyncMutex, RwLock as SyncRwLock, Weak},
     time::Duration,
 };
 use tokio::{
-    sync::{Mutex, Semaphore, broadcast, mpsc, watch},
+    sync::{Semaphore, broadcast, mpsc, watch},
     time::Instant,
 };
 use tokio_stream::wrappers::ReceiverStream;
@@ -74,9 +74,9 @@ struct ConversationChanges {
 
 #[derive(Clone)]
 pub struct LiveEvents {
-    topics: Arc<Mutex<HashMap<Topic, Weak<broadcast::Sender<Frame>>>>>,
+    topics: Arc<SyncRwLock<HashMap<Topic, Weak<broadcast::Sender<Frame>>>>>,
     publisher: Publisher,
-    projections: Arc<Mutex<HashMap<String, Option<ConversationChanges>>>>,
+    projections: Arc<SyncMutex<HashMap<String, Option<ConversationChanges>>>>,
     projection_slots: Arc<Semaphore>,
     shutdown: watch::Sender<bool>,
 }
@@ -106,8 +106,11 @@ impl LiveEvents {
         self.shutdown.send_replace(true);
     }
 
-    async fn listen(&self, topic: Topic) -> Subscription {
-        let mut topics = self.topics.lock().await;
+    fn listen(&self, topic: Topic) -> Subscription {
+        let mut topics = self
+            .topics
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         topics.retain(|_, channel| channel.strong_count() > 0);
         let channel = topics
             .get(&topic)
@@ -123,12 +126,16 @@ impl LiveEvents {
         }
     }
 
-    async fn channel(&self, topic: &Topic) -> Option<Arc<broadcast::Sender<Frame>>> {
-        self.topics.lock().await.get(topic).and_then(Weak::upgrade)
+    fn channel(&self, topic: &Topic) -> Option<Arc<broadcast::Sender<Frame>>> {
+        self.topics
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(topic)
+            .and_then(Weak::upgrade)
     }
 
-    async fn broadcast(&self, topic: Topic, frame: Frame) {
-        if let Some(channel) = self.channel(&topic).await {
+    fn broadcast(&self, topic: Topic, frame: Frame) {
+        if let Some(channel) = self.channel(&topic) {
             // 最后一位订阅者刚退出时，该帧留给下次重连的历史重放。
             drop(channel.send(frame));
         }
@@ -179,34 +186,30 @@ impl LiveEvents {
                     self.broadcast(
                         Topic::Conversation(conversation_id),
                         Frame::Closed("not_available"),
-                    )
-                    .await;
+                    );
                 }
                 Change::Catalog { space_id } => {
                     catalog.insert(space_id);
                 }
                 Change::Corrections { space_id } => {
-                    self.broadcast(Topic::Space(space_id), Frame::Corrections)
-                        .await;
+                    self.broadcast(Topic::Space(space_id), Frame::Corrections);
                 }
                 Change::Authority { space_id } => {
-                    self.broadcast(Topic::Space(space_id), Frame::Authority)
-                        .await;
+                    self.broadcast(Topic::Space(space_id), Frame::Authority);
                 }
                 Change::SessionRevoked { session_hash } => {
                     self.broadcast(
                         Topic::Session(session_hash),
                         Frame::Closed("unauthenticated"),
-                    )
-                    .await;
+                    );
                 }
             }
         }
         for space_id in catalog {
-            self.broadcast(Topic::Space(space_id), Frame::Catalog).await;
+            self.broadcast(Topic::Space(space_id), Frame::Catalog);
         }
         for (cid, mut update) in conversations {
-            let Some(channel) = self.channel(&Topic::Conversation(cid.clone())).await else {
+            let Some(channel) = self.channel(&Topic::Conversation(cid.clone())) else {
                 continue;
             };
             for event in std::mem::take(&mut update.events) {
@@ -222,12 +225,12 @@ impl LiveEvents {
                 }
             }
             if update.runs || update.tasks || update.queries {
-                self.schedule_projection(pool, cid, channel, update).await;
+                self.schedule_projection(pool, cid, channel, update);
             }
         }
     }
 
-    async fn schedule_projection(
+    fn schedule_projection(
         &self,
         pool: &MySqlPool,
         cid: String,
@@ -235,23 +238,28 @@ impl LiveEvents {
         update: ConversationChanges,
     ) {
         use std::collections::hash_map::Entry;
-        let mut projections = self.projections.lock().await;
-        match projections.entry(cid.clone()) {
-            Entry::Occupied(mut slot) => {
-                if let Some(pending) = slot.get_mut() {
-                    pending.runs |= update.runs;
-                    pending.tasks |= update.tasks;
-                    pending.queries |= update.queries;
-                    if update.context.is_some() {
-                        pending.context = update.context;
+        {
+            let mut projections = self
+                .projections
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match projections.entry(cid.clone()) {
+                Entry::Occupied(mut slot) => {
+                    if let Some(pending) = slot.get_mut() {
+                        pending.runs |= update.runs;
+                        pending.tasks |= update.tasks;
+                        pending.queries |= update.queries;
+                        if update.context.is_some() {
+                            pending.context = update.context;
+                        }
+                    } else {
+                        slot.insert(Some(update));
                     }
-                } else {
+                    return;
+                }
+                Entry::Vacant(slot) => {
                     slot.insert(Some(update));
                 }
-                return;
-            }
-            Entry::Vacant(slot) => {
-                slot.insert(Some(update));
             }
         }
         let live = self.clone();
@@ -259,7 +267,10 @@ impl LiveEvents {
         tokio::spawn(async move {
             loop {
                 let update = {
-                    let mut projections = live.projections.lock().await;
+                    let mut projections = live
+                        .projections
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     match projections.get_mut(&cid).and_then(Option::take) {
                         Some(update) => update,
                         None => {
@@ -306,6 +317,7 @@ async fn deliver_state(
         }
     };
     let read_started = Instant::now();
+    // 平台目录权核验必须在投影槽外完成，避免慢平台阻塞其他独立会话的本地状态投影。
     let context = data_agent::use_cases::knowledge::catalog_context(&context).await?;
     let state = overview(
         pool,
@@ -333,20 +345,31 @@ async fn overview(
     tasks: bool,
     queries: bool,
 ) -> Result<Value> {
-    let mut result = if runs {
-        // 投影槽只覆盖本地任务和运行读取，平台权限、结果查证沿各自请求期限。
-        let _permit = slots
-            .acquire()
-            .await
-            .map_err(|_| Error::new("unavailable"))?;
-        read_conversation::live_states(pool, context, cid, tasks).await?
-    } else {
-        json!({})
-    };
-    if queries {
-        result["query_list"] =
-            serde_json::to_value(query_workflow::list(pool, context, cid).await?)
+    let run_fut = async {
+        if runs {
+            // 投影槽只覆盖本地任务和运行读取，平台权限、结果查证沿各自请求期限。
+            let _permit = slots
+                .acquire()
+                .await
                 .map_err(|_| Error::new("unavailable"))?;
+            read_conversation::live_states(pool, context, cid, tasks).await
+        } else {
+            Ok(json!({}))
+        }
+    };
+    let query_fut = async {
+        if queries {
+            Ok(Some(
+                serde_json::to_value(query_workflow::list(pool, context, cid).await?)
+                    .map_err(|_| Error::new("unavailable"))?,
+            ))
+        } else {
+            Ok(None)
+        }
+    };
+    let (mut result, query_list) = tokio::try_join!(run_fut, query_fut)?;
+    if let Some(query_list) = query_list {
+        result["query_list"] = query_list;
     }
     Ok(result)
 }
@@ -404,7 +427,7 @@ async fn stream_identity(
     }
     let hash =
         access::session_token_hash(session_cookie(headers).ok_or(Error::new("unauthenticated"))?);
-    let revocation = state.live.listen(Topic::Session(hash.clone())).await;
+    let revocation = state.live.listen(Topic::Session(hash.clone()));
     let before_lookup = Instant::now();
     let session = access::resolve_session(&state.pool, &hash)
         .await?
@@ -436,21 +459,35 @@ async fn listen(
         return Err(failure(Error::new("unavailable")));
     }
     let (context, session) = stream_identity(&state, &headers).await.map_err(failure)?;
-    let mut space = state
-        .live
-        .listen(Topic::Space(context.space_id.clone()))
-        .await;
+    let mut space = state.live.listen(Topic::Space(context.space_id.clone()));
+    // 工作台首连只需查一次目录权限，供首屏事件重放与初始状态概览共用（不跨连接缓存）。
+    let (context, has_catalog) = if workbench && conversation.is_some() {
+        (
+            data_agent::use_cases::knowledge::catalog_context(&context)
+                .await
+                .map_err(failure)?,
+            true,
+        )
+    } else {
+        (context, false)
+    };
     // 先订阅再补历史，提交落在两步之间也可按序号去重。
     let tail = if let Some((cid, after)) = conversation {
-        let connection = state.live.listen(Topic::Conversation(cid.clone())).await;
-        let first = read_conversation::read_events(&state.pool, &context, &cid, after)
-            .await
-            .map_err(failure)?;
+        let connection = state.live.listen(Topic::Conversation(cid.clone()));
+        let first = read_conversation::read_events_with_context(
+            &state.pool,
+            &context,
+            &cid,
+            after,
+            has_catalog,
+        )
+        .await
+        .map_err(failure)?;
         Some((connection, cid, after, first))
     } else {
         None
     };
-    let (send, receive) = mpsc::channel(32);
+    let (send, receive) = mpsc::channel(128);
     tokio::spawn(async move {
         let revoked = async {
             if let Some((mut revoke, expires)) = session {
@@ -468,11 +505,18 @@ async fn listen(
             let mut initial_state_read = Instant::now();
             if let Some((connection, cid, after, first)) = tail {
                 cursor = after;
-                replay(&state.pool, &context, &cid, &send, &mut cursor, first).await?;
+                replay(
+                    &state.pool,
+                    &context,
+                    &cid,
+                    has_catalog,
+                    &send,
+                    &mut cursor,
+                    first,
+                )
+                .await?;
                 if workbench {
                     initial_state_read = Instant::now();
-                    let context =
-                        data_agent::use_cases::knowledge::catalog_context(&context).await?;
                     let initial = overview(
                         &state.pool,
                         &context,
@@ -580,6 +624,7 @@ async fn replay(
     pool: &MySqlPool,
     context: &AccessContext,
     cid: &str,
+    has_catalog: bool,
     send: &mpsc::Sender<OutboundEvent>,
     cursor: &mut u64,
     mut page: Vec<Value>,
@@ -603,7 +648,9 @@ async fn replay(
         if len < 1000 {
             return Ok(());
         }
-        page = read_conversation::read_events(pool, context, cid, *cursor).await?;
+        page =
+            read_conversation::read_events_with_context(pool, context, cid, *cursor, has_catalog)
+                .await?;
     }
 }
 
