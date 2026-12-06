@@ -1,5 +1,5 @@
 import { SessionManager, type FileEntry } from '@earendil-works/pi-coding-agent';
-import { constants, mkdirSync, lstatSync, chmodSync, openSync, closeSync, readFileSync, writeFileSync, fsyncSync, linkSync, unlinkSync, existsSync } from 'node:fs';
+import { constants, mkdirSync, lstatSync, fstatSync, chmodSync, fchmodSync, openSync, closeSync, readFileSync, writeFileSync, fsyncSync, linkSync, unlinkSync, existsSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -7,8 +7,8 @@ import { randomUUID } from 'node:crypto';
 
 const directory=resolve(fileURLToPath(new URL('../../../.local/pi-sessions/',import.meta.url)));
 const entryTypes=new Set(['message','model_change','thinking_level_change','usage','compaction','custom','custom_message','branch_summary','label','session_info','context_edit']);
-// 记录已完成权限校验与目录项 fsync 的日志路径；后续追加只需 fsync 文件本体即可保证内容落盘。
-const syncedJournalPaths = new Set<string>();
+// 记录已完成权限校验与目录项 fsync 的日志路径及其 inode；若文件被删除重建或权限被改宽则重新加固并 fsync 目录。
+const syncedJournalInodes = new Map<string, number>();
 
 function privateDirectory() {
   try {
@@ -65,15 +65,24 @@ function openJournal(cwd:string,file:string,sessionId:string,leaf:string|null) {
   return {manager,entries:verified};
 }
 function syncJournal(path:string, syncDirectory = false) {
-  const firstSync = syncDirectory || !syncedJournalPaths.has(path);
-  if (firstSync) chmodSync(path,0o600);
   const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW);
-  try{fsyncSync(fd);}finally{closeSync(fd);}
-  if (firstSync) {
+  let stat: ReturnType<typeof fstatSync>;
+  let needsDirSync = syncDirectory;
+  try {
+    stat = fstatSync(fd);
+    const modeChanged = (stat.mode & 0o777) !== 0o600;
+    const inodeChanged = syncedJournalInodes.get(path) !== stat.ino;
+    needsDirSync = syncDirectory || modeChanged || inodeChanged;
+    if (modeChanged) fchmodSync(fd, 0o600);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  if (needsDirSync) {
     const root=openSync(dirname(path),constants.O_RDONLY);
     try{fsyncSync(root);}finally{closeSync(root);}
-    if (syncedJournalPaths.size >= 256) syncedJournalPaths.clear();
-    syncedJournalPaths.add(path);
+    if (syncedJournalInodes.size >= 256) syncedJournalInodes.clear();
+    syncedJournalInodes.set(path, stat.ino);
   }
 }
 export function createStoredSession(cwd:string) {

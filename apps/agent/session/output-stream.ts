@@ -35,7 +35,7 @@ export function outputStream(write: (sequence: string, text: string) => Promise<
         inFlight--;
         if (inFlight === 0 && buffer && !closed && timer === undefined) {
           const remaining = Math.max(0, BATCH_WINDOW_MS - (Date.now() - lastFlushedAt));
-          schedule(remaining);
+          schedule(messageHasEmitted ? remaining : 0);
         }
       }
     });

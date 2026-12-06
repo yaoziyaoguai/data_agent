@@ -171,11 +171,25 @@ class ReadGuard:
             return sqlite3.SQLITE_OK if (second or '').lower() in ALLOWED_FUNCTIONS else sqlite3.SQLITE_DENY
         return sqlite3.SQLITE_OK if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_RECURSIVE) else sqlite3.SQLITE_DENY
 
-def _close_connections(ledger_db, ro_connections):
-    for conn in (*ro_connections, ledger_db):
-        if conn is not None:
-            with contextlib.suppress(sqlite3.Error):
-                conn.close()
+BUSINESS_POOL_LIMIT = 16
+
+
+def _close_pair(pair):
+    for conn in pair:
+        with contextlib.suppress(sqlite3.Error):
+            conn.close()
+
+
+def _close_resources(ledger_db, pool, pool_lock, pool_state):
+    with pool_lock:
+        pool_state['closed'] = True
+        pairs = list(pool)
+        pool.clear()
+    for pair in pairs:
+        _close_pair(pair)
+    if ledger_db is not None:
+        with contextlib.suppress(sqlite3.Error):
+            ledger_db.close()
 
 
 class Platform:
@@ -225,14 +239,14 @@ class Platform:
                 self.etl_nodes[target] = {'id':'build-' + target.replace('_','-'), 'sql':self.documents['etl.sql'], 'upstream_ids':self.upstream_ids}
         self._lock = threading.Lock()
         self._cache_lock = threading.Lock()
-        self._local = threading.local()
-        self._ro_connections = []
+        self._business_pool = []
+        self._pool_state = {'closed': False}
         self._permissions_cache = None
         self._catalog_cache = None
         self._result_cache = OrderedDict()
         self._ledger_db = sqlite3.connect(self.ledger, check_same_thread=False, timeout=5.0)
         self._ledger_db.row_factory = sqlite3.Row
-        self._finalizer = weakref.finalize(self, _close_connections, self._ledger_db, self._ro_connections)
+        self._finalizer = weakref.finalize(self, _close_resources, self._ledger_db, self._business_pool, self._cache_lock, self._pool_state)
         with self._ledger_db:
             self._ledger_db.execute('CREATE TABLE IF NOT EXISTS submissions(id TEXT PRIMARY KEY,owner TEXT,fp TEXT,payload TEXT,state TEXT,result TEXT,ready_at REAL,expires_at REAL,cancel TEXT DEFAULT "none")')
             if 'diagnostic' not in {column[1] for column in self._ledger_db.execute('PRAGMA table_info(submissions)')}:
@@ -256,18 +270,31 @@ class Platform:
             stats.append(key)
         return tuple(stats)
 
+    @contextlib.contextmanager
     def _business_connections(self):
-        pair = getattr(self._local, 'business_pair', None)
+        pair = None
+        with self._cache_lock:
+            if self._business_pool:
+                pair = self._business_pool.pop()
         if pair is None:
             # 禁用语句缓存以保证每次 EXPLAIN 与执行均触发 prepare 与 ReadGuard；
-            # 探针连接与被守卫查询连接严格分离，不共用同一连接。
+            # 探针连接与被守卫查询连接严格分离，不共用同一连接；使用有界借还池避免短连接线程退出泄漏 FD。
             db = sqlite3.connect(f'file:{self.business}?mode=ro', uri=True, cached_statements=0, check_same_thread=False)
             probe = sqlite3.connect(f'file:{self.business}?mode=ro', uri=True, cached_statements=0, check_same_thread=False)
             pair = (db, probe)
-            self._local.business_pair = pair
+        db, probe = pair
+        try:
+            yield db, probe
+        finally:
+            with contextlib.suppress(sqlite3.Error): db.set_progress_handler(None, 0)
+            with contextlib.suppress(sqlite3.Error): db.set_authorizer(None)
+            returned = False
             with self._cache_lock:
-                self._ro_connections.extend(pair)
-        return pair
+                if not self._pool_state['closed'] and len(self._business_pool) < BUSINESS_POOL_LIMIT:
+                    self._business_pool.append(pair)
+                    returned = True
+            if not returned:
+                _close_pair(pair)
 
     def _parse_result(self, qid, raw):
         if raw is None:
@@ -486,13 +513,14 @@ class Platform:
             return {'state': 'rejected', 'reason': 'invalid_input'}
         guard = None
         try:
-            db, probe = self._business_connections()
-            guard = ReadGuard(self.allowed_tables, probe, denied_tables)
-            db.set_authorizer(guard)
-            try:
-                db.execute('EXPLAIN ' + sql, params).fetchall()
-            finally:
-                db.set_authorizer(None)
+            with self._business_connections() as (db, probe):
+                guard = ReadGuard(self.allowed_tables, probe, denied_tables)
+                db.set_authorizer(guard)
+                cursor = db.execute('EXPLAIN ' + sql, params)
+                try:
+                    cursor.fetchall()
+                finally:
+                    cursor.close()
             return {'state': 'passed', 'reason': None, 'target_id': 'synthetic-sqlite', 'target_version': self.platform_version, 'dialect': 'SQLite', 'read_only': True}
         except (sqlite3.Error, ValueError, TypeError, OverflowError) as error:
             if guard and guard.denied:
@@ -643,19 +671,15 @@ class Platform:
                 args = json.loads(row['payload'])
                 deadline = time.monotonic() + 3
                 try:
-                    source, probe = self._business_connections()
-                    source.set_authorizer(ReadGuard(self.allowed_tables, probe, denied_tables))
-                    source.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
-                    try:
+                    with self._business_connections() as (source, probe):
+                        source.set_authorizer(ReadGuard(self.allowed_tables, probe, denied_tables))
+                        source.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
                         cursor = source.execute(args['sql'], args.get('parameters', {}))
                         try:
                             rows = cursor.fetchmany(1001)
                             description = cursor.description or []
                         finally:
                             cursor.close()
-                    finally:
-                        source.set_progress_handler(None, 0)
-                        source.set_authorizer(None)
                     truncated = len(rows) > 1000
                     rows = rows[:1000]
                     columns = [{'name': col[0],
