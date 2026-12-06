@@ -3,6 +3,8 @@ import type { ConversationModelSelection, ModelCatalog, ModelSelection } from ".
 import { api } from "../../shared/api.ts";
 import { modelDraftStorageKey, readModelDraft } from "./conversation-storage.ts";
 
+const emptyModels: ModelCatalog["models"] = [];
+
 export function useModelSelection(space: string, user: string, conversationId: string | null) {
   const key = modelDraftStorageKey(space, user, conversationId);
   const generation = useRef(0);
@@ -44,7 +46,7 @@ export function useModelSelection(space: string, user: string, conversationId: s
   },[busy,reload]);
   const current = state?.key === key ? state : null;
   const selection = current?.settings.selection ?? current?.catalog.default_selection ?? null;
-  const change = async (choice: ModelSelection) => {
+  const change = useCallback(async (choice: ModelSelection) => {
     if (!current || busy) return;
     const request = ++generation.current;
     setError("");
@@ -79,7 +81,7 @@ export function useModelSelection(space: string, user: string, conversationId: s
     } finally {
       if (request === generation.current) setBusy(false);
     }
-  };
+  }, [busy, conversationId, current, key, path, space, user]);
   const observedGeneration = generation.current;
   const afterMessageSaved = () => {
     // 选用方法创建的空会话在首问时才保存模型；只刷新未被后续选择替代的初始设置。
@@ -87,5 +89,5 @@ export function useModelSelection(space: string, user: string, conversationId: s
   };
   const valid = selection ? current?.catalog.models.some(model=>model.id===selection.model_id&&model.thinking_options.some(option=>option.value===selection.thinking_level)) : !current?.catalog.requires_model;
   const availabilityError = current&&!valid ? (selection ? '当前模型或思考档位已不可用，请选择一个可用模型后再发送。' : '尚未设置默认模型，请选择模型；没有可选模型时，请联系超级管理员配置。') : '';
-  return { selection, models: current?.catalog.models ?? [], busy, error: error || availabilityError, ready: !!current && !busy && !!valid, change, reload, afterMessageSaved };
+  return { selection, models: current?.catalog.models ?? emptyModels, busy, error: error || availabilityError, ready: !!current && !busy && !!valid, change, reload, afterMessageSaved };
 }

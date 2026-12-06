@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { memo, useId, useState } from "react";
 import type { QueryResults } from "../../../../../packages/contracts/generated/boundary.ts";
 
 import { isResultIdentifier, QueryColumnStatistics, QueryCsvDownload, QueryResultTable } from "./QueryResultTable.tsx";
@@ -18,12 +18,13 @@ export function chartColumns(result: QueryResults) {
   return { dimensions, measures };
 }
 
-export function QueryResultsView({ result, copiedSql, onCopySql, onShowSql, onOpenResults }: {
+export const QueryResultsView = memo(function QueryResultsView({ result, copiedSql, onCopySql, onShowSql, onOpenResults, onPrefetchResults }: {
   result: QueryResults;
   copiedSql?: boolean;
   onCopySql?: () => void;
   onShowSql: () => void;
   onOpenResults: () => void;
+  onPrefetchResults?: () => void;
 }) {
   const [mode, setMode] = useState<"table" | "chart">("table");
   const [dimension, setDimension] = useState<number | null>(null);
@@ -43,7 +44,7 @@ export function QueryResultsView({ result, copiedSql, onCopySql, onShowSql, onOp
   return <div className="result-panel">
     <div className="result-toolbar">
       <div className="segmented" aria-label="结果展示"><button aria-pressed={mode === "table" || !canChart} onClick={() => setMode("table")}>表格</button><button aria-pressed={mode === "chart" && canChart} disabled={!canChart} title={canChart ? "按分类和指标查看" : "当前结果缺少适合绘图的分类与数值指标"} onClick={() => setMode("chart")}>图表</button></div>
-      <div className="result-actions">{onCopySql && <button type="button" className="text-link" aria-label="复制 SQL" title="复制 SQL 及绑定参数" onClick={onCopySql}>{copiedSql ? "已复制" : "复制 SQL"}</button>}<button type="button" className="text-link" onClick={onShowSql}>最终 SQL</button><button type="button" className="text-link" onClick={onOpenResults}>查看完整表格</button><QueryCsvDownload queryId={result.query_id}/></div>
+      <div className="result-actions">{onCopySql && <button type="button" className="text-link" aria-label="复制 SQL" title="复制 SQL 及绑定参数" onClick={onCopySql}>{copiedSql ? "已复制" : "复制 SQL"}</button>}<button type="button" className="text-link" onClick={onShowSql}>最终 SQL</button><button type="button" className="text-link" onMouseEnter={onPrefetchResults} onFocus={onPrefetchResults} onClick={onOpenResults}>查看完整表格</button><QueryCsvDownload queryId={result.query_id}/></div>
     </div>
     {result.truncated && <p className="result-limit">结果已截断：下载也仅包含平台当前保存的结果。</p>}
     {!result.truncated && !result.result_complete && !result.next_cursor && <p className="result-limit">平台返回部分结果，下载仅包含当前可用的数据。</p>}
@@ -57,4 +58,4 @@ export function QueryResultsView({ result, copiedSql, onCopySql, onShowSql, onOp
     <QueryColumnStatistics columns={result.columns} statistics={result.statistics}/>
     <p className="result-caption">{moreRows ? `预览前 ${preview.length} 行 · 下载可查看更多数据` : `共 ${preview.length} 行`}{mode === "chart" && canChart ? " · 与表格相同范围" : ""}</p>
   </div>;
-}
+});

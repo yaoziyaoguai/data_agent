@@ -6,18 +6,9 @@ import type {
 } from "../../../../../packages/contracts/generated/boundary.ts";
 import { api } from "../../shared/api.ts";
 import { Modal } from "../../shared/Modal.tsx";
-import { conversationTitle } from "./conversation-title.ts";
+import { conversationTitle, formatConversationCreationTime } from "./conversation-title.ts";
 
-export const formatConversationCreationTime = (value?: string) =>
-  value
-    ? new Date(value).toLocaleString("zh-CN", {
-        month: "2-digit",
-        day: "2-digit",
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: false,
-      })
-    : "";
+export { formatConversationCreationTime };
 
 const queryExecutionLabel = (state: string) =>
   (

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import type {
   QueryView,
   QueryResults,
@@ -29,16 +29,20 @@ function status(q: QueryView) {
     )[q.execution_state] ?? q.execution_state
   );
 }
-export function QueryCard({
+export const QueryCard = memo(function QueryCard({
   query,
   authorityRevision,
   onEvidence,
   onOpenResults,
+  onPrefetchResults,
+  onPrefetchEvidence,
 }: {
   query: QueryView;
   authorityRevision: number;
   onEvidence: (id: string, summary?: string, version?: string) => void;
-  onOpenResults: () => void;
+  onOpenResults: (queryId: string) => void;
+  onPrefetchResults?: () => void;
+  onPrefetchEvidence?: () => void;
 }) {
   const [result, setResult] = useState<QueryResults | null>(null);
   const [error, setError] = useState("");
@@ -58,7 +62,9 @@ export function QueryCard({
         return `${roleLabel[role.role] ?? role.role} ${value}`;
       }).join(" · ")
     : "";
-  const copy = async () => {
+  const openResults = useCallback(() => onOpenResults(query.id), [onOpenResults, query.id]);
+  const showSqlModal = useCallback(() => setShowSql(true), []);
+  const copy = useCallback(async () => {
     if (!readable || !query.sql) return;
     const parameterText = Object.keys(parameters).length
       ? "\n\n-- 绑定参数（执行时需一并提供）\n" + JSON.stringify(parameters, null, 2).split("\n").map(line => "-- " + line).join("\n")
@@ -69,7 +75,8 @@ export function QueryCard({
     } catch {
       setError("复制失败，请选中 SQL 和参数后复制。");
     }
-  };
+  }, [parameters, query.sql, readable]);
+  const copySql = useCallback(() => { void copy(); }, [copy]);
   const cancel = async () => {
     setBusy(true);
     setError("");
@@ -169,7 +176,7 @@ export function QueryCard({
       {!readable && <p className="query-summary" role="status">查询来源已失效或无法核验，SQL、参数和结果已隐藏。查询状态仍会更新，运行中的查询仍可停止。</p>}
       {readable && query.execution_state !== "succeeded" && <p className="query-summary">{query.summary}</p>}
       {timeBasis && <p className="quiet query-time-basis">{timeBasis}</p>}
-      {readable && result && <QueryResultsView result={result} copiedSql={copied} onCopySql={query.sql ? () => void copy() : undefined} onShowSql={() => setShowSql(true)} onOpenResults={onOpenResults}/>}
+      {readable && result && <QueryResultsView result={result} copiedSql={copied} onCopySql={query.sql ? copySql : undefined} onShowSql={showSqlModal} onOpenResults={openResults} onPrefetchResults={onPrefetchResults}/>}
       {readable && query.execution_state === "succeeded" && <details className="query-conditions"><summary>本次查询条件</summary><p className="query-summary">{query.summary}</p></details>}
       {running ? <>
         <p className="quiet">{stopping ? "已发出停止请求，正在等待查询平台确认。你可以继续聊天。" : "正在后台运行，可以继续聊天或发起其他查询。"}</p>
@@ -177,7 +184,7 @@ export function QueryCard({
       </> : query.execution_state === "succeeded" && result ? (
         readable && <details className="executed-sql"><summary>实际执行的 SQL</summary>{collapsedSql}</details>
       ) : sql}
-      {readable && !!references.length && <details className="query-evidence"><summary>查看口径依据</summary><div className="evidence-row">{references.map(ref => <KnowledgeReference key={ref.object_id + ref.path} id={ref.object_id} path={ref.path} onOpen={id => onEvidence(id, query.summary, ref.version)}/>)}</div></details>}
+      {readable && !!references.length && <details className="query-evidence" onMouseEnter={onPrefetchEvidence} onToggle={event => { if (event.currentTarget.open) onPrefetchEvidence?.(); }}><summary>查看口径依据</summary><div className="evidence-row">{references.map(ref => <KnowledgeReference key={ref.object_id + ref.path} id={ref.object_id} path={ref.path} onOpen={id => onEvidence(id, query.summary, ref.version)}/>)}</div></details>}
       {readable && query.execution_state === "succeeded" && !result && !["result_expired", "forbidden", "not_available", "unauthenticated"].includes(error) && <p className="quiet">{busy ? "正在读取查询结果…" : <button onClick={() => readResult.current?.()}>重新读取结果</button>}</p>}
       {query.execution_state === "submission_unknown" && !stopping && (
         <p className="quiet">
@@ -198,4 +205,4 @@ export function QueryCard({
     </section>
   );
   return query.confirmation_state === "superseded" ? <details className="previous-query"><summary>此前的 SQL · 已被修改</summary>{content}</details> : content;
-}
+});

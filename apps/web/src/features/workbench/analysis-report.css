@@ -52,8 +52,6 @@
 .report-chart-empty { padding: 24px 16px; background: #f6f8fc; color: #52657d; }
 .report-chart-data .table-scroll { max-height: 360px; }
 .report-chart-data > a { display: inline-flex; align-items: center; min-height: 36px; margin-top: 8px; }
-.report-notice { padding: 8px 0; display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; color: #52657d; font-size: 12px; }
-.report-notice button { border: 0; background: transparent; padding: 6px 0; }
 @media (max-width: 700px) {
   .analysis-report-dialog { width: calc(100vw - 20px); }
   .report-heading h3 { font-size: 21px; }
@@ -62,6 +60,6 @@
   .report-figures { gap: 12px; }
   .report-figures > div { min-width: 0; max-width: 100%; }
   .report-figures dd { font-size: 19px; }
-  .report-notice button, .report-evidence summary, .report-chart-data summary, .report-query-links button, .report-chart-data > a { min-height: 44px; }
+  .report-evidence summary, .report-chart-data summary, .report-query-links button, .report-chart-data > a { min-height: 44px; }
   .report-evidence summary, .report-chart-data summary { display: list-item; padding: 10px 0; }
 }

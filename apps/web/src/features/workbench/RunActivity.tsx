@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import type { RunSnapshot, RunStepSummary } from "../../../../../packages/contracts/generated/boundary.ts";
 import { api } from "../../shared/api.ts";
 import "./run-activity.css";
@@ -12,7 +12,7 @@ function Steps({ steps }: { steps: RunStepSummary[] }) {
   </ol>;
 }
 
-export function RunActivity({ run, label, onStop }: { run: RunSnapshot; label: string; onStop: () => void }) {
+export const RunActivity = memo(function RunActivity({ run, label, onStop }: { run: RunSnapshot; label: string; onStop: () => void }) {
   const steps = run.completed_step_summaries;
   return <section className="run-activity" aria-label="运行进度">
     <div className="activity">
@@ -24,9 +24,9 @@ export function RunActivity({ run, label, onStop }: { run: RunSnapshot; label: s
       <Steps steps={steps}/>
     </details> : run.completed_steps ? <p className="run-step-count">已完成 {run.completed_steps} 步</p> : null}
   </section>;
-}
+});
 
-export function CompletedRunSteps({ cid, runId, authorityRevision }: {
+export const CompletedRunSteps = memo(function CompletedRunSteps({ cid, runId, authorityRevision }: {
   cid: string;
   runId: string;
   authorityRevision: number;
@@ -56,4 +56,4 @@ export function CompletedRunSteps({ cid, runId, authorityRevision }: {
       : current.steps.length ? <Steps steps={current.steps}/>
       : <p className="quiet">本次没有记录到工具步骤。</p>)}
   </details>;
-}
+});
