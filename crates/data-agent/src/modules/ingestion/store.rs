@@ -5,10 +5,10 @@ pub use super::catalog_storage::{
     save_catalog_table_in_tx, start_catalog_page_in_tx,
 };
 pub use super::prefill_storage::{
-    assert_prefill_active_in_tx, check_prefill_sources_in_tx, claim_prefill_in_tx,
-    finish_prefill_in_tx, prefill_status_in_tx, preparation_record_status_in_tx,
-    preparation_source_of, queue_prefill_in_tx, read_analysis_preference_in_tx,
-    record_prefill_draft_in_tx, save_analysis_preference_in_tx,
+    ListDecorations, assert_prefill_active_in_tx, check_prefill_sources_in_tx, claim_prefill_in_tx,
+    finish_prefill_in_tx, list_decorations_batch_in_tx, prefill_status_in_tx,
+    preparation_record_status_in_tx, preparation_source_of, queue_prefill_in_tx,
+    read_analysis_preference_in_tx, record_prefill_draft_in_tx, save_analysis_preference_in_tx,
 };
 use crate::{
     persistence::AppTx,
@@ -17,84 +17,7 @@ use crate::{
 use serde_json::{Value, json};
 use sqlx::Row;
 
-pub struct SyntheticSourceChanges {
-    pub changed: Vec<(String, u64)>,
-    pub catalog: String,
-    pub previous_catalog: Option<String>,
-}
-
-pub async fn sync_sources_in_tx(
-    tx: &mut AppTx<'_>,
-    ctx: &AccessContext,
-) -> Result<SyntheticSourceChanges> {
-    let space = &ctx.space_id;
-    let retain_archive = crate::types::retain_public_content_archives()?;
-    // 连首次空目录导入也串行；后取得锁的同步读取当前头和当前来源，不能写回旧快照。
-    sqlx::query("INSERT INTO source_sync_locks(space_id) VALUES(?) ON DUPLICATE KEY UPDATE space_id=VALUES(space_id)").bind(space).execute(tx.connection()).await?;
-    let heads =
-        sqlx::query("SELECT id,version FROM source_heads WHERE space_id=? ORDER BY id FOR UPDATE")
-            .bind(space)
-            .fetch_all(tx.connection())
-            .await?;
-    let expected: std::collections::HashMap<String, u64> = heads
-        .iter()
-        .map(|r| (r.get("id"), r.get("version")))
-        .collect();
-    let sources = super::synthetic_sources()?;
-    let mut changes = SyntheticSourceChanges {
-        changed: Vec::new(),
-        catalog: String::new(),
-        previous_catalog: None,
-    };
-    for (source, body) in sources {
-        let fp = fingerprint(&json!(body));
-        let old = sqlx::query(
-            "SELECT version,fingerprint FROM source_heads WHERE id=? AND space_id=? FOR UPDATE",
-        )
-        .bind(&source)
-        .bind(space)
-        .fetch_optional(tx.connection())
-        .await?;
-        let actual = old.as_ref().map_or(0, |r| r.get::<u64, _>("version"));
-        if actual != expected.get(&source).copied().unwrap_or(0) {
-            return Err(Error::new("version_conflict"));
-        }
-        let content_changed = old
-            .as_ref()
-            .is_none_or(|r| r.get::<String, _>("fingerprint") != fp);
-        let version = actual + u64::from(content_changed);
-        if source == "semantic-catalog" {
-            changes.catalog = body.clone();
-            if content_changed && actual > 0 {
-                // 持同一来源锁取更新前正文；不能在同步前读出另一份旧快照。
-                changes.previous_catalog = Some(
-                    read_source_in_tx(tx, ctx, &source, actual).await?["body"]
-                        .as_str()
-                        .ok_or(Error::new("source_unavailable"))?
-                        .to_owned(),
-                );
-            }
-        }
-        if content_changed {
-            if retain_archive {
-                sqlx::query("INSERT INTO source_revisions(source_id,version,body) VALUES(?,?,?) ON DUPLICATE KEY UPDATE body=COALESCE(source_revisions.body,VALUES(body))")
-                    .bind(&source)
-                    .bind(version)
-                    .bind(&body)
-                    .execute(tx.connection())
-                    .await?;
-            }
-            sqlx::query("INSERT INTO source_heads(id,space_id,version,fingerprint) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE version=VALUES(version),fingerprint=VALUES(fingerprint)").bind(&source).bind(space).bind(version).bind(&fp).execute(tx.connection()).await?;
-            changes.changed.push((source.clone(), version));
-        }
-        sqlx::query("INSERT INTO source_current(source_id,space_id,adapter_id,source_kind,namespace,external_id,revision,body,complete,metadata,content_fingerprint,explanation_fingerprint,comparison_method,parsed,observed_metadata) VALUES(?,?,'synthetic','table','fixtures',?,?,?,1,JSON_OBJECT(),?,?,'raw_v1',0,JSON_OBJECT()) ON DUPLICATE KEY UPDATE revision=VALUES(revision),body=VALUES(body),complete=VALUES(complete),metadata=VALUES(metadata),content_fingerprint=VALUES(content_fingerprint),explanation_fingerprint=VALUES(explanation_fingerprint),comparison_method=VALUES(comparison_method),parsed=VALUES(parsed)")
-            .bind(&source).bind(space).bind(&source).bind(version).bind(&body).bind(&fp).bind(&fp).execute(tx.connection()).await?;
-        if content_changed {
-            record_source_revision_in_tx(tx, &source, version, &ctx.user_id).await?;
-        }
-    }
-    Ok(changes)
-}
+pub use super::sync_storage::{SyntheticSourceChanges, sync_sources_in_tx};
 pub async fn source_version_in_tx(tx: &mut AppTx<'_>, space: &str, id: &str) -> Result<u64> {
     sqlx::query_scalar("SELECT version FROM source_heads WHERE id=? AND space_id=?")
         .bind(id)

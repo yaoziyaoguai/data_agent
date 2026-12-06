@@ -45,81 +45,111 @@ pub(in crate::use_cases) async fn check_refs_for_task_in_tx(
         .map(|_| ())
 }
 
-// 单只读事务内共享的语义绑定与引用核验缓存，随事务提交即丢弃，不跨请求保存状态。
+// 单只读事务内共享的语义绑定、依赖游走与引用核验缓存，随事务提交即丢弃，不跨请求保存状态。
 #[derive(Default)]
 pub(super) struct SemanticTxCache {
     pub(super) bindings: knowledge::TableBindingTxCache,
+    pub(super) walk: WalkTxCache,
     checked_refs: std::collections::HashMap<String, std::result::Result<Vec<Value>, &'static str>>,
     structure_refs: std::collections::HashMap<(String, u64), Value>,
 }
 
 impl SemanticTxCache {
-    // 对已预取的底层表 DDL 引用做一次批量结构核验与依赖游走，消除多表字段命中时的 N 次逐表往返。
+    // 对已预取的底层表 DDL 引用做一次批量结构核验与依赖游走：
+    // 优先复用同事务已取回的纯 DDL 完整映射标记与游走结论，跳过冗余查库。
     pub(super) async fn prefetch_checked_table_ddls_in_tx(
         &mut self,
         tx: &mut AppTx<'_>,
         ctx: &AccessContext,
     ) -> Result<()> {
-        let mut requests = Vec::new();
-        let mut cache_keys = Vec::new();
-        for (table_id, version) in self.bindings.cached_table_versions() {
+        let mut fallback_requests = Vec::new();
+        let mut fallback_keys = Vec::new();
+        let mut valid_items = Vec::new();
+        let mut selections = Vec::new();
+        for (table_id, version, ddl_plain_complete) in self.bindings.cached_table_versions() {
             let ref_list =
                 json!([{"object_id": table_id, "version": version.to_string(), "path": "ddl"}]);
             let key = crate::types::fingerprint(&ref_list);
             if self.checked_refs.contains_key(&key) {
                 continue;
             }
-            requests.push((table_id, version, "ddl".to_owned()));
-            cache_keys.push(key);
-        }
-        if requests.is_empty() {
-            return Ok(());
-        }
-        let fetched = knowledge::read_selected_structures_batch_in_tx(tx, ctx, &requests).await?;
-        let mut valid_items = Vec::new();
-        let mut selections = Vec::new();
-        for ((key, (table_id, version, _)), item) in
-            cache_keys.into_iter().zip(requests).zip(fetched)
-        {
-            match item {
-                Ok(v) => {
-                    let Some(entry_path) = v["entries"]
-                        .as_array()
-                        .filter(|entries| entries.len() == 1)
-                        .and_then(|entries| entries[0]["path"].as_str())
-                        .map(str::to_owned)
-                    else {
-                        continue;
-                    };
-                    if v["mapping_state"] != "complete"
-                        || !v["entries"][0]["effective_structure"].is_null()
-                        || !knowledge::semantic_dependencies(&v).is_empty()
-                    {
-                        continue;
-                    }
+            if ddl_plain_complete {
+                let reference =
+                    json!({"object_id": table_id, "version": version.to_string(), "path": "ddl"});
+                if self.walk.is_selection_clean(&table_id, version, "ddl") {
+                    self.checked_refs.insert(key, Ok(vec![reference]));
+                } else {
                     selections.push(knowledge::dependency_index::DependencySelection {
-                        object_id: table_id.clone(),
+                        object_id: table_id,
                         version,
-                        path: entry_path.clone(),
+                        path: "ddl".to_owned(),
                     });
-                    valid_items.push((
-                        key,
-                        json!({"object_id": table_id, "version": version.to_string(), "path": entry_path}),
-                    ));
+                    valid_items.push((key, reference));
                 }
-                Err(code) if matches!(code, "stale_knowledge" | "not_available") => {
-                    self.checked_refs.insert(key, Err(code));
+            } else {
+                fallback_requests.push((table_id, version, "ddl".to_owned()));
+                fallback_keys.push(key);
+            }
+        }
+        if !fallback_requests.is_empty() {
+            let fetched =
+                knowledge::read_selected_structures_batch_in_tx(tx, ctx, &fallback_requests)
+                    .await?;
+            for ((key, (table_id, version, _)), item) in fallback_keys
+                .into_iter()
+                .zip(fallback_requests)
+                .zip(fetched)
+            {
+                match item {
+                    Ok(v) => {
+                        let Some(entry_path) = v["entries"]
+                            .as_array()
+                            .filter(|entries| entries.len() == 1)
+                            .and_then(|entries| entries[0]["path"].as_str())
+                            .map(str::to_owned)
+                        else {
+                            continue;
+                        };
+                        if v["mapping_state"] != "complete"
+                            || !v["entries"][0]["effective_structure"].is_null()
+                            || !knowledge::semantic_dependencies(&v).is_empty()
+                        {
+                            continue;
+                        }
+                        let reference = json!({"object_id": table_id, "version": version.to_string(), "path": entry_path});
+                        if self
+                            .walk
+                            .is_selection_clean(&table_id, version, &entry_path)
+                        {
+                            self.checked_refs.insert(key, Ok(vec![reference]));
+                        } else {
+                            selections.push(knowledge::dependency_index::DependencySelection {
+                                object_id: table_id,
+                                version,
+                                path: entry_path,
+                            });
+                            valid_items.push((key, reference));
+                        }
+                    }
+                    Err(code) if matches!(code, "stale_knowledge" | "not_available") => {
+                        self.checked_refs.insert(key, Err(code));
+                    }
+                    Err(_) => {}
                 }
-                Err(_) => {}
             }
         }
         if selections.is_empty() {
             return Ok(());
         }
-        // walk_selected_required_batch_in_tx 单批上限 200；按 200 分片预取，避免候选跨引超 200 张表触发 payload_limit。
+        // walk_selected_required_cached_in_tx 单批上限 200；按 200 分片预取，避免候选跨引超 200 张表触发 payload_limit。
         for (selection_chunk, item_chunk) in selections.chunks(200).zip(valid_items.chunks(200)) {
-            let verdict =
-                walk_selected_required_batch_in_tx(tx, &ctx.space_id, selection_chunk).await?;
+            let verdict = walk_selected_required_cached_in_tx(
+                tx,
+                &ctx.space_id,
+                selection_chunk,
+                &mut self.walk,
+            )
+            .await?;
             if verdict.stale.is_empty() {
                 for (key, reference) in item_chunk {
                     self.checked_refs
@@ -129,156 +159,6 @@ impl SemanticTxCache {
         }
         Ok(())
     }
-}
-
-// 批量层序依赖游走：与 dependency_validation::walk_selected_required_in_tx 语义完全等价，
-// 每层先去重再批量 resolve_selections_exact_in_tx，消除多字段指向同表时的数十次逐条往返。
-pub(in crate::use_cases) async fn walk_required_batch_in_tx(
-    tx: &mut AppTx<'_>,
-    space: &str,
-    roots: &[(String, u64)],
-) -> Result<crate::use_cases::dependency_validation::DependencyVerdict> {
-    let selections: Vec<_> = roots
-        .iter()
-        .cloned()
-        .map(knowledge::dependency_index::DependencySelection::from)
-        .collect();
-    walk_selected_required_batch_in_tx(tx, space, &selections).await
-}
-
-pub(in crate::use_cases) async fn walk_selected_required_batch_in_tx(
-    tx: &mut AppTx<'_>,
-    space: &str,
-    roots: &[knowledge::dependency_index::DependencySelection],
-) -> Result<crate::use_cases::dependency_validation::DependencyVerdict> {
-    use crate::use_cases::dependency_validation::{DependencyVerdict, StaleDependency};
-    use knowledge::dependency_index::{
-        DependencyRow, DependencySelection, complete_selections_in_tx, content_fingerprint,
-        resolve_selections_exact_in_tx, selected_dependencies_in_tx,
-    };
-    use std::collections::{HashMap, HashSet};
-
-    if roots.len() > 200 {
-        return Err(Error::new("payload_limit"));
-    }
-    let mut verdict = DependencyVerdict::default();
-    let mut visited: HashSet<DependencySelection> = roots.iter().cloned().collect();
-    let mut bodies: HashMap<(String, String), Option<Value>> = HashMap::new();
-    let mut frontier = roots.to_vec();
-    while !frontier.is_empty() {
-        let mut mapped = Vec::new();
-        for chunk in frontier.chunks(200) {
-            let known = complete_selections_in_tx(tx, chunk).await?;
-            for owner in chunk {
-                if known.contains(owner) {
-                    mapped.push(owner.clone());
-                } else {
-                    verdict
-                        .unknown
-                        .push((owner.object_id.clone(), owner.version));
-                }
-            }
-        }
-        let mut rows: Vec<DependencyRow> = Vec::new();
-        for chunk in mapped.chunks(200) {
-            rows.extend(selected_dependencies_in_tx(tx, chunk, Some("required")).await?);
-        }
-        let mut platform_ids = Vec::new();
-        let mut object_ids = Vec::new();
-        for row in &rows {
-            match row.target_kind.as_str() {
-                "platform" => platform_ids.push(row.target_id.clone()),
-                _ => object_ids.push(row.target_id.clone()),
-            }
-        }
-        platform_ids.sort();
-        platform_ids.dedup();
-        object_ids.sort();
-        object_ids.dedup();
-        let mut current: HashMap<(String, String), Option<u64>> = HashMap::new();
-        for (id, version) in ingestion::source_versions_in_tx(tx, space, &platform_ids).await? {
-            current.insert(("platform".to_owned(), id), Some(version));
-        }
-        for (id, version) in knowledge::enabled_versions_in_tx(tx, &object_ids).await? {
-            current.insert(("object".to_owned(), id), Some(version));
-        }
-        let mut to_resolve: Vec<DependencySelection> = Vec::new();
-        let mut to_resolve_seen: HashSet<DependencySelection> = HashSet::new();
-        let mut raw_next: Vec<DependencySelection> = Vec::new();
-        for row in rows {
-            if row.target_id == row.owner_id && row.target_kind == "document" {
-                continue;
-            }
-            let kind = if row.target_kind == "platform" {
-                "platform"
-            } else {
-                "object"
-            };
-            let live = current
-                .get(&(kind.to_owned(), row.target_id.clone()))
-                .cloned()
-                .flatten();
-            let mut valid = live == Some(row.target_revision);
-            if !valid && !row.target_fingerprint.is_empty() {
-                let cache_key = (kind.to_owned(), row.target_id.clone());
-                let body = if let Some(cached) = bodies.get(&cache_key) {
-                    cached.clone()
-                } else {
-                    let loaded = if kind == "platform" {
-                        ingestion::current_source_body_in_tx(tx, space, &row.target_id)
-                            .await?
-                            .map(Value::String)
-                    } else {
-                        knowledge::enabled_body_in_tx(tx, &row.target_id).await?
-                    };
-                    bodies.insert(cache_key, loaded.clone());
-                    loaded
-                };
-                if let Some(body) = body {
-                    valid = content_fingerprint(&row.target_kind, &body, &row.target_path)
-                        == row.target_fingerprint;
-                }
-            }
-            if !valid {
-                verdict.stale.push(StaleDependency {
-                    owner_id: row.owner_id,
-                    entry_path: row.entry_path,
-                    target_kind: row.target_kind,
-                    target_id: row.target_id,
-                    registered_revision: row.target_revision,
-                    current_revision: live,
-                });
-            } else if row.target_kind == "knowledge" {
-                let selected = DependencySelection {
-                    object_id: row.target_id,
-                    version: row.target_revision,
-                    path: row.target_path,
-                };
-                if to_resolve_seen.insert(selected.clone()) {
-                    to_resolve.push(selected.clone());
-                }
-                raw_next.push(selected);
-            }
-        }
-        let mut next = Vec::new();
-        if !to_resolve.is_empty() {
-            let resolved_list = resolve_selections_exact_in_tx(tx, &to_resolve).await?;
-            let resolved_map: HashMap<DependencySelection, Option<DependencySelection>> =
-                to_resolve.into_iter().zip(resolved_list).collect();
-            for selected in raw_next {
-                match resolved_map.get(&selected).and_then(Option::as_ref) {
-                    Some(target) => {
-                        if visited.insert(target.clone()) {
-                            next.push(target.clone());
-                        }
-                    }
-                    None => verdict.unknown.push((selected.object_id, selected.version)),
-                }
-            }
-        }
-        frontier = next;
-    }
-    Ok(verdict)
 }
 
 pub(super) async fn current_structure_refs_cached_in_tx(

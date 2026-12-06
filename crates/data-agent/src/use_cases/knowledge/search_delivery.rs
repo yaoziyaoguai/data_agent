@@ -339,3 +339,52 @@ pub(super) async fn assemble_search_in_tx(
         coverage: json!({"state":if read_budget_hit{"bounded"}else if vector.quota_limited(){"candidate_limit"}else if (!terms.complete&&window_sql_active)||vector.bounded||index_lag||reads.deadline_capped||!reads.failed.is_empty(){"bounded"}else{"complete"},"candidate_limit":1000,"candidate_count":vector.budget.count(),"query_terms_complete":terms.complete,"vector_state":vector.state,"index_state":index_state,"index_lag":index_lag,"index_check_incomplete":index_check_incomplete,"channels":channels,"scope_applied":!scope.kinds.is_empty()||scope.anchor.is_some()||scope.domain.is_some()}),
     })
 }
+
+pub(super) async fn finish_search_stage(
+    pool: &MySqlPool,
+    ctx: &AccessContext,
+    request: &ScopedSearchRequest<'_>,
+    search: KnowledgeSearch,
+    source_selection_versions: Vec<(String, String)>,
+) -> Result<ScopedSearchStage> {
+    // 浏览检索入口（include_raw=false 且无会话/资产游标）仅取公共知识结果，
+    // 跳过未使用的个人资产目录只读事务与记忆依赖扫描。
+    if !request.include_raw && request.cid.is_empty() && request.asset_after.is_none() {
+        return Ok(ScopedSearchStage {
+            search,
+            items: Vec::new(),
+            page: json!({
+                "memories": [],
+                "selected_skills": [],
+                "next_asset_after": null,
+                "total": 0,
+                "cursor_invalid": false,
+            }),
+            source_selection_versions,
+        });
+    }
+    // 资产/记忆读取与普通检索共用原目录入口，选择原文不改变个人资产能力。
+    let mut tx = AppTx::begin(pool).await?;
+    let mut assets: Vec<_> = crate::modules::assets::list_in_tx(&mut tx, ctx, true)
+        .await?
+        .into_iter()
+        .filter(|v| v["kind"] == "memory")
+        .collect();
+    if !request.cid.is_empty() {
+        assets.extend(crate::modules::assets::selected_in_tx(&mut tx, ctx, request.cid).await?);
+    }
+    let items = valid_assets_in_tx(&mut tx, ctx, assets, None).await?;
+    let page = retrieval::asset_directory(
+        items.clone(),
+        request.query,
+        request.asset_after,
+        request.limit,
+    )?;
+    tx.commit().await?;
+    Ok(ScopedSearchStage {
+        search,
+        items,
+        page,
+        source_selection_versions,
+    })
+}

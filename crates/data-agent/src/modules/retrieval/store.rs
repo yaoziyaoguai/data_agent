@@ -108,7 +108,9 @@ pub async fn content_candidates_scoped_in_tx(
             ", LATERAL (SELECT IF(\
                JSON_UNQUOTE(JSON_EXTRACT(r.body,'$.kind'))='query_example' \
                OR JSON_CONTAINS(COALESCE(JSON_EXTRACT(r.body,'$.entries[*].effective_structure.kind'),JSON_ARRAY()),'\"query_example\"') \
-               OR JSON_EXTRACT(r.body,'$.entries[*].*.statements[0]') IS NOT NULL \
+               OR JSON_EXTRACT(r.body,'$.entries[*].human_override.statements[0]') IS NOT NULL \
+               OR JSON_EXTRACT(r.body,'$.entries[*].suggestion.statements[0]') IS NOT NULL \
+               OR JSON_EXTRACT(r.body,'$.entries[*].source_facts.statements[0]') IS NOT NULL \
                OR INSTR(LOWER(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(r.body,'$.name')),'')),",
         )
         .push_bind(query.to_lowercase())

@@ -200,12 +200,12 @@ pub(in crate::modules::knowledge) async fn read_table_binding_in_tx(
     }))
 }
 
-// 批量预取同一只读事务内结构绑定所引用的表头与 DDL，消除检索多命中时的重复查库。
+// 批量预取同一只读事务内结构绑定所引用的表头、DDL 及纯 DDL 完整映射标记，消除后续重复读表结构。
 pub(in crate::modules::knowledge) async fn read_table_bindings_batch_in_tx(
     tx: &mut AppTx<'_>,
     ctx: &AccessContext,
     ids: &[String],
-) -> Result<std::collections::HashMap<String, std::result::Result<Value, &'static str>>> {
+) -> Result<std::collections::HashMap<String, std::result::Result<(Value, bool), &'static str>>> {
     let mut result = std::collections::HashMap::with_capacity(ids.len());
     if ids.is_empty() {
         return Ok(result);
@@ -215,11 +215,27 @@ pub(in crate::modules::knowledge) async fn read_table_bindings_batch_in_tx(
     }
     for chunk in ids.chunks(100) {
         let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(
-            "SELECT k.id,k.kind,k.name,k.version,
+            "SELECT k.id,k.kind,k.name,k.version,m.mapping_state,
                (SELECT JSON_UNQUOTE(JSON_EXTRACT(j.entry,'$.effective_value'))
                 FROM JSON_TABLE(k.body,'$.entries[*]' COLUMNS(entry JSON PATH '$')) j
-                WHERE JSON_UNQUOTE(JSON_EXTRACT(j.entry,'$.path'))='ddl' LIMIT 1) AS ddl
-             FROM knowledge_objects k WHERE k.space_id=",
+                WHERE JSON_UNQUOTE(JSON_EXTRACT(j.entry,'$.path'))='ddl' LIMIT 1) AS ddl,
+               (SELECT COUNT(*)
+                FROM JSON_TABLE(k.body,'$.entries[*]' COLUMNS(entry JSON PATH '$')) j
+                WHERE BINARY JSON_UNQUOTE(JSON_EXTRACT(j.entry,'$.entry_id'))='ddl'
+                   OR BINARY JSON_UNQUOTE(JSON_EXTRACT(j.entry,'$.path'))='ddl') AS ddl_matches,
+               (SELECT COUNT(*)
+                FROM JSON_TABLE(k.body,'$.entries[*]' COLUMNS(entry JSON PATH '$')) j
+                WHERE (BINARY JSON_UNQUOTE(JSON_EXTRACT(j.entry,'$.entry_id'))='ddl'
+                    OR BINARY JSON_UNQUOTE(JSON_EXTRACT(j.entry,'$.path'))='ddl')
+                  AND BINARY JSON_UNQUOTE(JSON_EXTRACT(j.entry,'$.path'))='ddl'
+                  AND JSON_TYPE(CASE WHEN JSON_TYPE(JSON_EXTRACT(j.entry,'$.human_override'))='OBJECT'
+                        THEN JSON_EXTRACT(j.entry,'$.human_override.structured_value')
+                      WHEN JSON_TYPE(JSON_EXTRACT(j.entry,'$.suggestion.value'))='STRING'
+                        THEN JSON_EXTRACT(j.entry,'$.suggestion.structured_value')
+                      ELSE JSON_EXTRACT(j.entry,'$.source_facts.structured_value') END) IS NULL) AS ddl_plain_count
+             FROM knowledge_objects k
+             LEFT JOIN knowledge_dependency_states m ON m.owner_id=k.id AND m.owner_version=k.version
+             WHERE k.space_id=",
         );
         query
             .push_bind(&ctx.space_id)
@@ -231,20 +247,29 @@ pub(in crate::modules::knowledge) async fn read_table_bindings_batch_in_tx(
         query.push(")");
         push_table_access(&mut query, ctx);
         for row in query.build().fetch_all(tx.connection()).await? {
-            let id: String = row.get("id");
-            if row.get::<String, _>("kind") != "table" {
+            let id: String = row.try_get("id")?;
+            if row.try_get::<String, _>("kind")? != "table" {
                 result.insert(id, Err("invalid_input"));
                 continue;
             }
+            let mapping_state: Option<String> = row.try_get("mapping_state")?;
+            let ddl_matches: i64 = row.try_get("ddl_matches")?;
+            let ddl_plain_count: i64 = row.try_get("ddl_plain_count")?;
+            let ddl_plain_complete = mapping_state.as_deref() == Some("complete")
+                && ddl_matches == 1
+                && ddl_plain_count == 1;
             result.insert(
                 id.clone(),
-                Ok(json!({
-                    "id": id,
-                    "kind": "table",
-                    "name": row.get::<String, _>("name"),
-                    "version": row.get::<u64, _>("version").to_string(),
-                    "entries": [{"path": "ddl", "effective_value": row.get::<Option<String>, _>("ddl")}],
-                })),
+                Ok((
+                    json!({
+                        "id": id,
+                        "kind": "table",
+                        "name": row.try_get::<String, _>("name")?,
+                        "version": row.try_get::<u64, _>("version")?.to_string(),
+                        "entries": [{"path": "ddl", "effective_value": row.try_get::<Option<String>, _>("ddl")?}],
+                    }),
+                    ddl_plain_complete,
+                )),
             );
         }
     }

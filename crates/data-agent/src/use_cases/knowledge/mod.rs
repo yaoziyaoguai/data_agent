@@ -7,12 +7,16 @@ pub(in crate::use_cases) use catalog::after_seeded_in_tx;
 pub(super) use catalog::semantic_object_in_tx;
 pub(crate) use catalog::sync_catalog;
 use catalog::{current_catalog_in_tx, semantic_object_cached_in_tx, sources_in_tx};
+mod dependency_walk;
+pub(in crate::use_cases) use dependency_walk::walk_selected_required_batch_in_tx;
+use dependency_walk::{
+    WalkTxCache, walk_required_cached_in_tx, walk_selected_required_cached_in_tx,
+};
 mod references;
 pub(super) use references::check_adoptable_refs_in_tx;
-pub(in crate::use_cases) use references::walk_selected_required_batch_in_tx;
 use references::{
     SemanticTxCache, check_input_structure_sources_in_tx, checked_refs_cached_in_tx,
-    current_structure_refs_cached_in_tx, walk_required_batch_in_tx,
+    current_structure_refs_cached_in_tx,
 };
 pub(super) use references::{assert_selection_sources_in_tx, check_refs_for_task_in_tx};
 pub use references::{
@@ -33,13 +37,12 @@ use search_candidates::{
     load_selected_batch_in_tx, ordered_candidates_with, ranked_candidates_in_tx,
 };
 mod search_stage;
-use search_stage::finish_search_stage;
 pub use search_stage::{restore_search_stage_outside_lock, search_stage_outside_lock};
 mod search_sources;
 pub use search_sources::assert_search_fresh_in_tx;
 pub(super) use search_sources::search_selected_sources_outside_lock;
 mod search_delivery;
-use search_delivery::assemble_search_in_tx;
+use search_delivery::{assemble_search_in_tx, finish_search_stage};
 
 use crate::{
     contracts,
@@ -68,11 +71,12 @@ pub async fn initialize(pool: &MySqlPool, space: &str) -> Result<()> {
             .await?
             .is_some();
     tx.commit().await?;
-    // 首次启动建样例；已有资料的更新只经手动同步，重启不替用户导入新版本。
+    // 首次启动建样例（sync_catalog 已批量补登全部目录对象归属）；已有资料的更新只经手动同步，
+    // 热重启仅做轻量头信息归属补登，不替用户导入新版本。
     if !initialized {
         sync_catalog(pool, &ctx).await?;
+        return Ok(());
     }
-    // 启动归属补登只读轻量头信息（id/kind/字段related_ids），不搬运全部 547 份对象正文。
     let mut tx = AppTx::begin(pool).await?;
     let heads = knowledge::ownership_heads_in_tx(&mut tx, &ctx).await?;
     let tables: std::collections::HashSet<&str> = heads
@@ -175,6 +179,21 @@ pub async fn list(
     } else {
         None
     };
+    if let Some(ref result) = searched
+        && related.is_none()
+        && result.objects.is_empty()
+    {
+        return Ok(json!({
+            "objects": [],
+            "next_after_id": null,
+            "search_coverage": result.coverage,
+            "retrieval_mode": if result.coverage["vector_state"] == "available" {
+                "hybrid_authoritative"
+            } else {
+                "lexical_authoritative"
+            }
+        }));
+    }
     let mut tx = AppTx::begin(pool).await?;
     if let Some(object) = related {
         let parent = knowledge::read_in_tx(&mut tx, ctx, object, None, true).await?;
@@ -185,7 +204,7 @@ pub async fn list(
             }
         }
     }
-    let (values, next, coverage) = if let Some(ref result) = searched {
+    let (mut values, next, coverage) = if let Some(ref result) = searched {
         (result.objects.clone(), None, Some(result.coverage.clone()))
     } else {
         let is_admin = access::is_super_maintainer(ctx)?;
@@ -225,13 +244,27 @@ pub async fn list(
             (values, next, None)
         }
     };
-    let mut values = values;
-    // 同只读事务内复用整理状态与常用表偏好，避免多字段命中同表/同来源时重复查询。
-    let mut prep_cache: std::collections::HashMap<(String, u64), Value> =
-        std::collections::HashMap::new();
-    let mut pref_cache: std::collections::HashMap<String, Option<Value>> =
-        std::collections::HashMap::new();
-    for value in &mut values {
+    decorate_list_objects_in_tx(&mut tx, ctx, &mut values).await?;
+    tx.commit().await?;
+    Ok(
+        json!({"objects":values,"next_after_id":next,"search_coverage":coverage,"retrieval_mode":if searched.as_ref().is_some_and(|result| result.coverage["vector_state"]=="available"){"hybrid_authoritative"}else{"lexical_authoritative"}}),
+    )
+}
+
+// 列表与浏览检索的同事务批量装饰：按单事务批量查询维护快照、预填状态、来源整理记录与表偏好，
+// 保持与逐对象读取完全一致的权限与缺失报错语义，绝不跨请求缓存权限。
+async fn decorate_list_objects_in_tx(
+    tx: &mut AppTx<'_>,
+    ctx: &AccessContext,
+    values: &mut [Value],
+) -> Result<()> {
+    if values.is_empty() {
+        return Ok(());
+    }
+    let mut object_ids: Vec<&str> = Vec::with_capacity(values.len());
+    let mut prep_keys: Vec<(String, u64)> = Vec::new();
+    let mut table_ids: Vec<&str> = Vec::new();
+    for value in values.iter_mut() {
         // 工具采用元信息由检索工具保留；维护HTTP沿用正式对象契约。05切片2起
         // 检索命中对象为窄读装配，条目级瞬态键（窄读定位/必要来源）不进HTTP契约。
         if let Some(object) = value.as_object_mut() {
@@ -250,51 +283,85 @@ pub async fn list(
                 entry.remove("statement_dependencies");
             }
         }
-        value["maintenance"] =
-            access::maintenance_snapshot_in_tx(&mut tx, ctx, value["id"].as_str().unwrap_or(""))
-                .await?;
-        value["prefill_status"] =
-            ingestion::prefill_status_in_tx(&mut tx, ctx, value["id"].as_str().unwrap_or(""))
-                .await?;
-        value["preparation_status"] = if let Some(key) = ingestion::preparation_source_of(value) {
-            if let Some(cached) = prep_cache.get(&key) {
-                cached.clone()
-            } else {
-                let status = preparation_status_in_tx(&mut tx, ctx, value).await?;
-                prep_cache.insert(key, status.clone());
-                status
-            }
-        } else {
-            Value::Null
-        };
-        let table_pref_key = match value["kind"].as_str() {
-            Some("table") => value["id"].as_str().map(str::to_owned),
+    }
+    for value in values.iter() {
+        object_ids.push(
+            value["id"]
+                .as_str()
+                .ok_or_else(|| Error::new("not_available"))?,
+        );
+        if let Some(key) = ingestion::preparation_source_of(value) {
+            prep_keys.push(key);
+        }
+        let table_id = match value["kind"].as_str() {
+            Some("table") => value["id"].as_str(),
             Some("field") => value["related_ids"].as_array().and_then(|ids| {
                 ids.iter()
                     .find_map(|v| v.as_str().filter(|id| id.starts_with("table-")))
-                    .map(str::to_owned)
             }),
             _ => None,
         };
-        let preference = if let Some(table_id) = table_pref_key {
-            if let Some(cached) = pref_cache.get(&table_id) {
-                cached.clone()
-            } else {
-                let loaded = ingestion::read_analysis_preference_in_tx(&mut tx, ctx, value).await?;
-                pref_cache.insert(table_id, loaded.clone());
-                loaded
-            }
-        } else {
-            None
+        if let Some(table_id) = table_id {
+            table_ids.push(table_id);
+        }
+    }
+    let maintenance_map = access::maintenance_snapshots_batch_in_tx(tx, ctx, &object_ids).await?;
+    let mut decorations =
+        ingestion::list_decorations_batch_in_tx(tx, ctx, &object_ids, &prep_keys, &table_ids)
+            .await?;
+    let mut checked_missing_jobs = std::collections::HashSet::new();
+    for (source, revision) in &prep_keys {
+        if !decorations
+            .preparation
+            .contains_key(&(source.clone(), *revision))
+            && checked_missing_jobs.insert((source.clone(), *revision))
+            && let Some(state) =
+                jobs::latest_source_job_state_in_tx(tx, "prepare_source", source, *revision).await?
+        {
+            decorations.preparation.insert(
+                (source.clone(), *revision),
+                json!({
+                    "source_id": source,
+                    "revision": revision.to_string(),
+                    "state": state,
+                    "error_code": Value::Null,
+                }),
+            );
+        }
+    }
+    for value in values.iter_mut() {
+        let id = value["id"]
+            .as_str()
+            .ok_or_else(|| Error::new("not_available"))?;
+        let maintenance = maintenance_map
+            .get(id)
+            .ok_or_else(|| Error::new("not_available"))?
+            .clone();
+        let prefill = decorations.prefill.get(id).cloned().unwrap_or(Value::Null);
+        let preparation = ingestion::preparation_source_of(value)
+            .and_then(|key| decorations.preparation.get(&key).cloned())
+            .unwrap_or(Value::Null);
+        let table_pref = match value["kind"].as_str() {
+            Some("table") => value["id"]
+                .as_str()
+                .and_then(|tid| decorations.analysis_preference.get(tid).cloned()),
+            Some("field") => value["related_ids"]
+                .as_array()
+                .and_then(|ids| {
+                    ids.iter()
+                        .find_map(|v| v.as_str().filter(|id| id.starts_with("table-")))
+                })
+                .and_then(|tid| decorations.analysis_preference.get(tid).cloned()),
+            _ => None,
         };
-        if let Some(preference) = preference {
+        value["maintenance"] = maintenance;
+        value["prefill_status"] = prefill;
+        value["preparation_status"] = preparation;
+        if let Some(preference) = table_pref {
             value["analysis_preference"] = preference;
         }
     }
-    tx.commit().await?;
-    Ok(
-        json!({"objects":values,"next_after_id":next,"search_coverage":coverage,"retrieval_mode":if searched.as_ref().is_some_and(|result| result.coverage["vector_state"]=="available"){"hybrid_authoritative"}else{"lexical_authoritative"}}),
-    )
+    Ok(())
 }
 pub async fn read(
     pool: &MySqlPool,

@@ -62,6 +62,171 @@ pub async fn read_analysis_preference_in_tx(
         .unwrap_or_else(|| json!({"table_id":table,"version":"1","preferred":false}))))
 }
 
+pub struct ListDecorations {
+    pub prefill: std::collections::HashMap<String, Value>,
+    pub preparation: std::collections::HashMap<(String, u64), Value>,
+    pub analysis_preference: std::collections::HashMap<String, Value>,
+}
+
+// 单次 UNION ALL 批量读取列表/检索页所需的预填状态、来源整理记录与常用表偏好，
+// 全部表归属 ingestion 模块，保持原排序键、缺失默认值与单事务只读快照语义。
+pub async fn list_decorations_batch_in_tx(
+    tx: &mut AppTx<'_>,
+    ctx: &AccessContext,
+    objects: &[&str],
+    sources: &[(String, u64)],
+    table_ids: &[&str],
+) -> Result<ListDecorations> {
+    let mut unique_objects: Vec<&str> = Vec::with_capacity(objects.len());
+    let mut seen_obj = std::collections::HashSet::with_capacity(objects.len());
+    for &object in objects {
+        if seen_obj.insert(object) {
+            unique_objects.push(object);
+        }
+    }
+    let mut unique_sources: Vec<&(String, u64)> = Vec::with_capacity(sources.len());
+    let mut seen_src = std::collections::HashSet::with_capacity(sources.len());
+    for key in sources {
+        if seen_src.insert((key.0.as_str(), key.1)) {
+            unique_sources.push(key);
+        }
+    }
+    let mut unique_tables: Vec<&str> = Vec::with_capacity(table_ids.len());
+    let mut seen_tbl = std::collections::HashSet::with_capacity(table_ids.len());
+    for &table in table_ids {
+        if seen_tbl.insert(table) {
+            unique_tables.push(table);
+        }
+    }
+    let mut out = ListDecorations {
+        prefill: std::collections::HashMap::new(),
+        preparation: std::collections::HashMap::new(),
+        analysis_preference: std::collections::HashMap::with_capacity(unique_tables.len()),
+    };
+    let rounds = unique_objects
+        .len()
+        .div_ceil(200)
+        .max(unique_sources.len().div_ceil(200))
+        .max(unique_tables.len().div_ceil(200));
+    for round in 0..rounds {
+        let obj_chunk = unique_objects
+            .get(round * 200..)
+            .map(|s| &s[..s.len().min(200)])
+            .unwrap_or(&[]);
+        let src_chunk = unique_sources
+            .get(round * 200..)
+            .map(|s| &s[..s.len().min(200)])
+            .unwrap_or(&[]);
+        let tbl_chunk = unique_tables
+            .get(round * 200..)
+            .map(|s| &s[..s.len().min(200)])
+            .unwrap_or(&[]);
+        let mut sql = sqlx::QueryBuilder::<sqlx::MySql>::new("");
+        let mut has_branch = false;
+        if !obj_chunk.is_empty() {
+            sql.push(
+                "SELECT 'prefill' AS rec_kind,p.object_id AS k1,CAST(0 AS UNSIGNED) AS k2,\
+                 p.id AS v1,p.state AS v2,p.error_code AS v3,CAST(0 AS SIGNED) AS flag \
+                 FROM (SELECT object_id,id,state,error_code,\
+                   ROW_NUMBER() OVER (PARTITION BY object_id ORDER BY created_at DESC,id DESC) AS rn \
+                   FROM prefill_attempts WHERE space_id=",
+            )
+            .push_bind(&ctx.space_id)
+            .push(" AND object_id IN (");
+            let mut keys = sql.separated(",");
+            for object in obj_chunk {
+                keys.push_bind(*object);
+            }
+            sql.push(")) AS p WHERE p.rn=1");
+            has_branch = true;
+        }
+        if !src_chunk.is_empty() {
+            if has_branch {
+                sql.push(" UNION ALL ");
+            }
+            sql.push(
+                "SELECT 'prep' AS rec_kind,s.source_id AS k1,s.revision AS k2,\
+                 s.semantic_status AS v1,'' AS v2,s.error_code AS v3,CAST(0 AS SIGNED) AS flag \
+                 FROM (SELECT source_id,revision,semantic_status,error_code,\
+                   ROW_NUMBER() OVER (PARTITION BY source_id,revision ORDER BY method_version DESC) AS rn \
+                   FROM source_preparations WHERE space_id=",
+            )
+            .push_bind(&ctx.space_id)
+            .push(" AND (source_id,revision) IN (");
+            let mut tuples = sql.separated(",");
+            for (source, revision) in src_chunk {
+                tuples.push("(");
+                tuples.push_bind_unseparated(source.as_str());
+                tuples.push_unseparated(",");
+                tuples.push_bind_unseparated(*revision);
+                tuples.push_unseparated(")");
+            }
+            sql.push(")) AS s WHERE s.rn=1");
+            has_branch = true;
+        }
+        if !tbl_chunk.is_empty() {
+            if has_branch {
+                sql.push(" UNION ALL ");
+            }
+            sql.push(
+                "SELECT 'pref' AS rec_kind,table_id AS k1,version AS k2,\
+                 '' AS v1,'' AS v2,CAST(NULL AS CHAR(64)) AS v3,CAST(preferred AS SIGNED) AS flag \
+                 FROM table_analysis_preferences WHERE space_id=",
+            )
+            .push_bind(&ctx.space_id)
+            .push(" AND table_id IN (");
+            let mut keys = sql.separated(",");
+            for table in tbl_chunk {
+                keys.push_bind(*table);
+            }
+            sql.push(")");
+            has_branch = true;
+        }
+        if !has_branch {
+            continue;
+        }
+        for row in sql.build().fetch_all(tx.connection()).await? {
+            let kind: String = row.try_get("rec_kind")?;
+            let k1: String = row.try_get("k1")?;
+            let k2: u64 = row.try_get("k2")?;
+            let v1: String = row.try_get("v1")?;
+            let v2: String = row.try_get("v2")?;
+            let v3: Option<String> = row.try_get("v3")?;
+            let flag: i64 = row.try_get("flag")?;
+            match kind.as_str() {
+                "prefill" => {
+                    out.prefill
+                        .insert(k1, json!({"attempt_id": v1, "state": v2, "error_code": v3}));
+                }
+                "prep" => {
+                    out.preparation.insert(
+                        (k1.clone(), k2),
+                        json!({
+                            "source_id": k1,
+                            "revision": k2.to_string(),
+                            "state": v1,
+                            "error_code": v3,
+                        }),
+                    );
+                }
+                "pref" => {
+                    out.analysis_preference.insert(
+                        k1.clone(),
+                        json!({"table_id": k1, "version": k2.to_string(), "preferred": flag != 0}),
+                    );
+                }
+                _ => return Err(Error::new("invalid_state")),
+            }
+        }
+    }
+    for table in unique_tables {
+        out.analysis_preference
+            .entry(table.to_owned())
+            .or_insert_with(|| json!({"table_id": table, "version": "1", "preferred": false}));
+    }
+    Ok(out)
+}
+
 pub async fn save_analysis_preference_in_tx(
     tx: &mut AppTx<'_>,
     ctx: &AccessContext,
@@ -280,4 +445,114 @@ pub async fn record_prefill_draft_in_tx(
         .bind(super::prefill::timing()?.1)
         .bind(attempt).execute(tx.connection()).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn list_decorations_batch_matches_single_queries() {
+        let Ok(url) = std::env::var("DATA_AGENT_DATABASE_URL") else {
+            return;
+        };
+        assert!(url.contains("/data_agent_test_") || url.contains("/data_agent_trial_"));
+        let pool = crate::persistence::connect(&url).await.unwrap();
+        let space = "batch-ingestion-parity";
+        let ctx = AccessContext {
+            user_id: "alice".into(),
+            space_id: space.into(),
+            request_id: "batch-ingestion-parity".into(),
+            table_access: None,
+        };
+        let mut tx = AppTx::begin(&pool).await.unwrap();
+        for table in [
+            "prefill_attempts",
+            "source_preparations",
+            "table_analysis_preferences",
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE space_id=?"
+            )))
+            .bind(space)
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO prefill_attempts(id,space_id,object_id,expected_version,input_fingerprint,input_json,state,error_code,created_at) VALUES \
+             ('att-a',?,'obj-1',1,'fp1',JSON_OBJECT(),'failed','model_timeout','2026-01-01 00:00:00.000'),\
+             ('att-b',?,'obj-1',2,'fp2',JSON_OBJECT(),'completed',NULL,'2026-01-01 00:00:00.000')",
+        )
+        .bind(space)
+        .bind(space)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO source_preparations(space_id,source_id,revision,method_version,input_fingerprint,dependency_fingerprint,semantic_status,unresolved,error_code) VALUES \
+             (?,'src-1',2,'v1','ifp1','dfp1','failed',JSON_ARRAY(),'parse_failed'),\
+             (?,'src-1',2,'v2','ifp2','dfp2','ready',JSON_ARRAY(),NULL)",
+        )
+        .bind(space)
+        .bind(space)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO table_analysis_preferences(space_id,table_id,version,preferred,updated_by) VALUES (?,'table-a',4,1,'alice')",
+        )
+        .bind(space)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+
+        let batch = list_decorations_batch_in_tx(
+            &mut tx,
+            &ctx,
+            &["obj-1", "obj-none"],
+            &[("src-1".into(), 2), ("src-none".into(), 1)],
+            &["table-a", "table-default"],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            batch.prefill.get("obj-1").cloned().unwrap_or(Value::Null),
+            prefill_status_in_tx(&mut tx, &ctx, "obj-1").await.unwrap()
+        );
+        assert_eq!(
+            batch
+                .prefill
+                .get("obj-none")
+                .cloned()
+                .unwrap_or(Value::Null),
+            prefill_status_in_tx(&mut tx, &ctx, "obj-none")
+                .await
+                .unwrap()
+        );
+        let obj_src = json!({"kind": "table", "source_id": "src-1", "source_version": "2"});
+        assert_eq!(
+            batch
+                .preparation
+                .get(&("src-1".into(), 2))
+                .cloned()
+                .unwrap_or(Value::Null),
+            preparation_record_status_in_tx(&mut tx, &ctx, &obj_src)
+                .await
+                .unwrap()
+        );
+        assert!(!batch.preparation.contains_key(&("src-none".into(), 1)));
+        for table in ["table-a", "table-default"] {
+            let single = read_analysis_preference_in_tx(
+                &mut tx,
+                &ctx,
+                &json!({"kind": "table", "id": table}),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(batch.analysis_preference[table], single);
+        }
+        drop(tx);
+    }
 }

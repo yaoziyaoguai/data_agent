@@ -319,6 +319,11 @@ pub(super) async fn load_selected_batch_in_tx(
             })
             .collect();
         if !hit_refs.is_empty() {
+            tx_cache.bindings.seed_owner_dependencies(
+                &hit_refs,
+                &tx_cache.walk.complete,
+                &tx_cache.walk.dep_rows,
+            );
             tx_cache.bindings.prefetch_in_tx(tx, ctx, &hit_refs).await?;
             tx_cache.prefetch_checked_table_ddls_in_tx(tx, ctx).await?;
         }
@@ -401,6 +406,7 @@ pub(super) async fn ranked_candidates_in_tx(
     scope: &KnowledgeSearchScope,
     hints: Option<&crate::contracts::generated::Hints>,
     cache: &mut VerdictCache,
+    tx_cache: &mut SemanticTxCache,
 ) -> Result<Vec<Value>> {
     let mut fresh: Vec<&str> = Vec::new();
     for candidate in ordered {
@@ -411,7 +417,7 @@ pub(super) async fn ranked_candidates_in_tx(
             fresh.push(id);
         }
     }
-    for chunk in fresh.chunks(50) {
+    for chunk in fresh.chunks(200) {
         let chunk: Vec<String> = chunk.iter().map(|id| (*id).to_owned()).collect();
         let values = knowledge::candidate_meta_in_tx(tx, ctx, &chunk, hints).await?;
         for id in chunk {
@@ -440,10 +446,13 @@ pub(super) async fn ranked_candidates_in_tx(
         })
         .filter(|owner| !cache.complete.contains(owner) && owner_seen.insert(owner.clone()))
         .collect();
-    for chunk in owners.chunks(200) {
-        cache
-            .complete
-            .extend(knowledge::dependency_index::complete_members_in_tx(tx, chunk).await?);
+    // 单次合并读取 mapping_state='complete' 与有效必要依赖行，供后续游走与表绑定直接复用。
+    tx_cache.walk.seed_enabled_from_meta(&cache.meta);
+    tx_cache.walk.ensure_owners_in_tx(tx, &owners).await?;
+    for owner in &owners {
+        if tx_cache.walk.complete.contains(owner) {
+            cache.complete.insert(owner.clone());
+        }
     }
     // 只对依赖索引完备且尚未判定过的owner游走；判定结果（含"未失效"）缓存，
     // 跨轮不重复游走。
@@ -455,7 +464,8 @@ pub(super) async fn ranked_candidates_in_tx(
     }
     for chunk in pending.chunks(200) {
         let roots: Vec<_> = chunk.to_vec();
-        let verdict = walk_required_batch_in_tx(tx, &ctx.space_id, &roots).await?;
+        let verdict =
+            walk_required_cached_in_tx(tx, &ctx.space_id, &roots, &mut tx_cache.walk).await?;
         if verdict.stale.is_empty() {
             for root in &roots {
                 cache.stale.insert(root.0.clone(), false);
@@ -465,8 +475,13 @@ pub(super) async fn ranked_candidates_in_tx(
         // stale条目的owner可能是链路中间成员而非候选根；组内有stale时逐根
         // 定位归属，无stale的组无需逐根往返。
         for root in roots {
-            let single =
-                walk_required_batch_in_tx(tx, &ctx.space_id, std::slice::from_ref(&root)).await?;
+            let single = walk_required_cached_in_tx(
+                tx,
+                &ctx.space_id,
+                std::slice::from_ref(&root),
+                &mut tx_cache.walk,
+            )
+            .await?;
             cache.stale.insert(root.0, !single.stale.is_empty());
         }
     }

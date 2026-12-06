@@ -6,6 +6,8 @@ pub mod prefill;
 #[path = "prefill_storage/store.rs"]
 mod prefill_storage;
 pub mod preparation;
+#[path = "sync_storage/store.rs"]
+mod sync_storage;
 pub(crate) use store::push_checkpoint_platform_heads;
 pub use store::{
     begin_catalog_read_in_tx, catalog_candidate_in_tx, catalog_upstream_in_tx,
@@ -14,8 +16,9 @@ pub use store::{
 };
 mod store;
 pub use store::{
-    SyntheticSourceChanges, assert_prefill_active_in_tx, check_prefill_sources_in_tx,
-    claim_prefill_in_tx, current_source_body_in_tx, effective_versions_in_tx, finish_prefill_in_tx,
+    ListDecorations, SyntheticSourceChanges, assert_prefill_active_in_tx,
+    check_prefill_sources_in_tx, claim_prefill_in_tx, current_source_body_in_tx,
+    effective_versions_in_tx, finish_prefill_in_tx, list_decorations_batch_in_tx,
     locate_source_quote_in_tx, prefill_status_in_tx, preparation_record_status_in_tx,
     preparation_source_of, queue_prefill_in_tx, read_source_in_tx, read_source_meta_in_tx,
     read_source_metas_in_tx, read_source_window_in_tx, readable_source_candidate_in_tx,

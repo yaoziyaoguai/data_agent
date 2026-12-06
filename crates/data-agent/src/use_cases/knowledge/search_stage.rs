@@ -162,6 +162,7 @@ async fn drive_stage(
     let mut evaluated = std::collections::HashSet::new();
     let mut embedding_error = None;
     let mut pending_events = std::collections::VecDeque::new();
+    let mut sql_coalesce_until: Option<tokio::time::Instant> = None;
     let outcome: Result<()> = async {
         if let Some(error) = setup_error { return Err(error); }
         loop {
@@ -269,12 +270,32 @@ async fn drive_stage(
                 else { vector.lexical.clone() };
             let mut enough = false;
             let ordered = ordered_candidates_with(&lexical, vector);
-            if !ordered.is_empty() || (include_raw && (!vector.raw.lexical.is_empty() || !vector.raw.dense.is_empty())) {
+            // 纯 SQL 词法后备两 owner 并行扫描通常仅差 2–5ms；短暂汇合（上限 50ms 且不超 deadline）
+            // 避免先返回的一路在 events 非空时退化为 max_batch=1 逐条读库并拆出多余事务。
+            let sql_in_flight = usize::from(sql[0].in_flight) + usize::from(sql[1].in_flight);
+            let wait_peer_sql = sql_active
+                && sql_in_flight > 0
+                && embedding.is_none()
+                && events.len() == sql_in_flight
+                && (sql[0].succeeded || sql[1].succeeded)
+                && {
+                    let until = *sql_coalesce_until.get_or_insert_with(|| {
+                        deadline.min(
+                            tokio::time::Instant::now() + std::time::Duration::from_millis(50),
+                        )
+                    });
+                    tokio::time::Instant::now() < until
+                };
+            if !wait_peer_sql
+                && (!ordered.is_empty()
+                    || (include_raw && (!vector.raw.lexical.is_empty() || !vector.raw.dense.is_empty())))
+            {
                 let mut tx = match tokio::time::timeout_at(deadline, AppTx::begin(pool)).await {
                     Ok(tx) => tx?, Err(_) => { reads.deadline_capped = true; break; }
                 };
+                let mut semantic_tx_cache = SemanticTxCache::default();
                 let ranked = match tokio::time::timeout_at(deadline,
-                    ranked_candidates_in_tx(&mut tx, ctx, &ordered, scope, hints, &mut cache)).await {
+                    ranked_candidates_in_tx(&mut tx, ctx, &ordered, scope, hints, &mut cache, &mut semantic_tx_cache)).await {
                     Ok(ranked) => ranked?, Err(_) => { reads.deadline_capped = true; break; }
                 };
                 if restored_window {
@@ -322,7 +343,6 @@ async fn drive_stage(
                 reads.sequence = rank.sequence.clone();
                 evaluated.extend(ordered.iter().map(|candidate| format!("k:{}", retrieval::knowledge_record(candidate))));
                 evaluated.extend(rank.sequence.iter().map(|(_, key)| key.clone()));
-                let mut semantic_tx_cache = SemanticTxCache::default();
                 let mut selected = 0usize;
                 let mut seq_idx = 0usize;
                 while seq_idx < rank.sequence.len() {
@@ -430,6 +450,11 @@ async fn drive_stage(
                 }
             }
             // 等任一事件，不等完整通道/轮。接到的结果回填，下轮先吸收所有就绪结果。
+            let wait_deadline = if wait_peer_sql {
+                sql_coalesce_until.map_or(deadline, |until| until.min(deadline))
+            } else {
+                deadline
+            };
             tokio::select! {
                 event = events.join_next(), if !events.is_empty() => {
                     if let Some(event) = event {
@@ -450,7 +475,12 @@ async fn drive_stage(
                         Err(error) => { embedding_error = Some(error); break; }
                     }
                 }
-                _ = tokio::time::sleep_until(deadline) => { reads.deadline_capped = true; break; }
+                _ = tokio::time::sleep_until(wait_deadline) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        reads.deadline_capped = true;
+                        break;
+                    }
+                }
             }
         }
         Ok(())
@@ -732,39 +762,6 @@ async fn run_search_stage(
     )
     .await?;
     finish_search_stage(pool, ctx, request, search, vec![]).await
-}
-
-pub(super) async fn finish_search_stage(
-    pool: &MySqlPool,
-    ctx: &AccessContext,
-    request: &ScopedSearchRequest<'_>,
-    search: KnowledgeSearch,
-    source_selection_versions: Vec<(String, String)>,
-) -> Result<ScopedSearchStage> {
-    // 资产/记忆读取与普通检索共用原目录入口，选择原文不改变个人资产能力。
-    let mut tx = AppTx::begin(pool).await?;
-    let mut assets: Vec<_> = crate::modules::assets::list_in_tx(&mut tx, ctx, true)
-        .await?
-        .into_iter()
-        .filter(|v| v["kind"] == "memory")
-        .collect();
-    if !request.cid.is_empty() {
-        assets.extend(crate::modules::assets::selected_in_tx(&mut tx, ctx, request.cid).await?);
-    }
-    let items = valid_assets_in_tx(&mut tx, ctx, assets, None).await?;
-    let page = retrieval::asset_directory(
-        items.clone(),
-        request.query,
-        request.asset_after,
-        request.limit,
-    )?;
-    tx.commit().await?;
-    Ok(ScopedSearchStage {
-        search,
-        items,
-        page,
-        source_selection_versions,
-    })
 }
 
 // 已知对象的精确原文选择复用raw候选、补读和原回执游标；不启动另一套检索。

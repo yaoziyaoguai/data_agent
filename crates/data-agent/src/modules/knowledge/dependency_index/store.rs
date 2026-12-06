@@ -176,6 +176,62 @@ pub async fn effective_required_in_tx(
     effective_dependencies_in_tx(tx, owners, Some("required")).await
 }
 
+// 合并读取 mapping_state='complete' 归属与对应有效依赖行，消除游走每层分两次查库往返。
+pub async fn complete_effective_dependencies_in_tx(
+    tx: &mut AppTx<'_>,
+    owners: &[(String, u64)],
+    purpose: Option<&str>,
+) -> Result<(HashSet<(String, u64)>, Vec<DependencyRow>)> {
+    if owners.is_empty() {
+        return Ok((HashSet::new(), Vec::new()));
+    }
+    if owners.len() > 200 {
+        return Err(Error::new("payload_limit"));
+    }
+    let tuple_list = placeholders(owners.len(), 2);
+    let purpose_filter = purpose
+        .map(|value| format!(" AND d.purpose='{value}'"))
+        .unwrap_or_default();
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT s.owner_id,s.owner_version,\
+         d.entry_path,d.layer,d.purpose,d.role,d.target_kind,d.target_id,d.target_revision,d.target_path,COALESCE(d.target_fingerprint,'') AS target_fingerprint \
+         FROM knowledge_dependency_states s \
+         LEFT JOIN knowledge_dependencies d \
+           ON d.owner_id=s.owner_id AND d.owner_version=s.owner_version AND d.effective=1{purpose_filter} \
+         WHERE (s.owner_id,s.owner_version) IN ({tuple_list}) AND s.mapping_state='complete'"
+    )));
+    for (owner, version) in owners {
+        query = query.bind(owner).bind(version);
+    }
+    let fetched = query.fetch_all(tx.connection()).await?;
+    let mut complete = HashSet::new();
+    let mut rows = Vec::new();
+    for row in fetched {
+        let owner_id: String = row.try_get("owner_id")?;
+        let owner_version: u64 = row.try_get("owner_version")?;
+        complete.insert((owner_id.clone(), owner_version));
+        let Some(entry_path) = row.try_get::<Option<String>, _>("entry_path")? else {
+            continue;
+        };
+        let target_fingerprint: String = row.try_get("target_fingerprint")?;
+        rows.push(DependencyRow {
+            owner_id,
+            owner_version,
+            entry_path,
+            layer: row.try_get("layer")?,
+            purpose: row.try_get("purpose")?,
+            role: row.try_get("role")?,
+            effective: true,
+            target_kind: row.try_get("target_kind")?,
+            target_id: row.try_get("target_id")?,
+            target_revision: row.try_get("target_revision")?,
+            target_path: row.try_get("target_path")?,
+            target_fingerprint,
+        });
+    }
+    Ok((complete, rows))
+}
+
 // 有效依赖批量读取；purpose为None时读全部用途（实际贡献根不能只取required）。
 // 用途值是内部常量，不拼调用方输入。
 pub(super) async fn effective_dependencies_in_tx(

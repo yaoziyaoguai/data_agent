@@ -264,7 +264,9 @@ pub async fn matching_content_in_tx(
             ", LATERAL (SELECT IF(\
                k.kind='query_example' \
                OR JSON_CONTAINS(COALESCE(JSON_EXTRACT(k.body,'$.entries[*].effective_structure.kind'),JSON_ARRAY()),'\"query_example\"') \
-               OR JSON_EXTRACT(k.body,'$.entries[*].*.statements[0]') IS NOT NULL \
+               OR JSON_EXTRACT(k.body,'$.entries[*].human_override.statements[0]') IS NOT NULL \
+               OR JSON_EXTRACT(k.body,'$.entries[*].suggestion.statements[0]') IS NOT NULL \
+               OR JSON_EXTRACT(k.body,'$.entries[*].source_facts.statements[0]') IS NOT NULL \
                OR INSTR(LOWER(k.name),",
         )
         .push_bind(query.to_lowercase())
@@ -580,7 +582,7 @@ pub async fn candidate_meta_in_tx(
     hints: Option<&crate::contracts::generated::Hints>,
 ) -> Result<Vec<Value>> {
     let mut values = Vec::new();
-    for chunk in ids.chunks(50) {
+    for chunk in ids.chunks(200) {
         let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(
             "SELECT k.id,k.name,k.version,k.state,k.kind,k.source_id,k.source_version,",
         );

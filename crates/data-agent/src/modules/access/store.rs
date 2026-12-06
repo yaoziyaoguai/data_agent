@@ -202,6 +202,65 @@ pub async fn maintenance_snapshot_in_tx(
     read_maintenance_in_tx(tx, ctx, object, false).await
 }
 
+// 列表与检索的批量只读归属快照：与 maintenance_snapshot_in_tx 同语义且同事务内实时读取，
+// 绝不跨请求缓存；任一请求对象缺少归属记录时立即返回 not_available，保持 fail-fast。
+pub async fn maintenance_snapshots_batch_in_tx(
+    tx: &mut AppTx<'_>,
+    ctx: &AccessContext,
+    objects: &[&str],
+) -> Result<std::collections::HashMap<String, Value>> {
+    let mut unique: Vec<&str> = Vec::with_capacity(objects.len());
+    let mut seen = std::collections::HashSet::with_capacity(objects.len());
+    for &object in objects {
+        if seen.insert(object) {
+            unique.push(object);
+        }
+    }
+    let mut snapshots = std::collections::HashMap::with_capacity(unique.len());
+    if unique.is_empty() {
+        return Ok(snapshots);
+    }
+    let admin = super::is_super_maintainer(ctx)?;
+    for chunk in unique.chunks(200) {
+        let mut sql = sqlx::QueryBuilder::<sqlx::MySql>::new(
+            "SELECT b.object_id,b.authority_id,o.maintainer_id,o.source,o.version \
+             FROM semantic_ownership b \
+             JOIN semantic_ownership o ON o.space_id=b.space_id AND o.object_id=b.authority_id \
+             WHERE b.space_id=",
+        );
+        sql.push_bind(&ctx.space_id).push(" AND b.object_id IN (");
+        let mut ids = sql.separated(",");
+        for object in chunk {
+            ids.push_bind(*object);
+        }
+        sql.push(")");
+        for row in sql.build().fetch_all(tx.connection()).await? {
+            let object_id: String = row.try_get("object_id")?;
+            let owner: Option<String> = row.try_get("maintainer_id")?;
+            let source: String = row.try_get("source")?;
+            let authority: String = row.try_get("authority_id")?;
+            let version: u64 = row.try_get("version")?;
+            let can_edit = admin || owner.as_deref() == Some(ctx.user_id.as_str());
+            let can_assign = admin && source != "datasight" && authority == object_id;
+            snapshots.insert(
+                object_id,
+                json!({
+                    "authority_id": authority,
+                    "maintainer_id": owner,
+                    "source": source,
+                    "version": version.to_string(),
+                    "can_edit": can_edit,
+                    "can_assign": can_assign,
+                }),
+            );
+        }
+    }
+    if snapshots.len() != unique.len() {
+        return Err(Error::new("not_available"));
+    }
+    Ok(snapshots)
+}
+
 async fn read_maintenance_in_tx(
     tx: &mut AppTx<'_>,
     ctx: &AccessContext,
@@ -287,4 +346,56 @@ pub async fn assign_in_tx(
             .bind(input["maintainer_id"].as_str()).bind(&ctx.user_id).bind(&ctx.space_id).bind(object).execute(tx.connection()).await?;
         maintenance_in_tx(tx, ctx, object).await
     }).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn maintenance_snapshots_batch_matches_single_and_fails_on_missing() {
+        let Ok(url) = std::env::var("DATA_AGENT_DATABASE_URL") else {
+            return;
+        };
+        assert!(url.contains("/data_agent_test_") || url.contains("/data_agent_trial_"));
+        let pool = crate::persistence::connect(&url).await.unwrap();
+        let space = "batch-access-parity";
+        let ctx = AccessContext {
+            user_id: "bob".into(),
+            space_id: space.into(),
+            request_id: "batch-access-parity".into(),
+            table_access: None,
+        };
+        let mut tx = AppTx::begin(&pool).await.unwrap();
+        sqlx::query("DELETE FROM semantic_ownership WHERE space_id=?")
+            .bind(space)
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO semantic_ownership(space_id,object_id,authority_id,maintainer_id,source,version,updated_by) VALUES \
+             (?,'tbl-1','tbl-1','bob','datasight',3,'datasight'),\
+             (?,'fld-1','tbl-1',NULL,'datasight',1,'datasight'),\
+             (?,'doc-1','doc-1','carol','creator',2,'carol')",
+        )
+        .bind(space)
+        .bind(space)
+        .bind(space)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        let batch =
+            maintenance_snapshots_batch_in_tx(&mut tx, &ctx, &["tbl-1", "fld-1", "doc-1", "fld-1"])
+                .await
+                .unwrap();
+        for id in ["tbl-1", "fld-1", "doc-1"] {
+            let single = maintenance_snapshot_in_tx(&mut tx, &ctx, id).await.unwrap();
+            assert_eq!(batch[id], single, "批量快照须与单查一致: {id}");
+        }
+        let missing = maintenance_snapshots_batch_in_tx(&mut tx, &ctx, &["tbl-1", "missing-obj"])
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code, "not_available");
+        drop(tx);
+    }
 }

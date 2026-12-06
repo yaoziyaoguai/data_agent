@@ -13,11 +13,50 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 // 单只读事务内复用的表 DDL 绑定与依赖行缓存：随事务提交即丢弃，绝不跨请求缓存权限或版本。
 #[derive(Default)]
 pub struct TableBindingTxCache {
-    tables: HashMap<String, std::result::Result<(Value, String), &'static str>>,
+    tables: HashMap<String, std::result::Result<(Value, String, bool), &'static str>>,
     selected_deps: HashMap<(String, u64, String), Vec<DependencyRow>>,
 }
 
 impl TableBindingTxCache {
+    // 复用同一事务内依赖游走已取回的有效依赖行，避免结构装配再次查询 knowledge_dependencies。
+    pub fn seed_owner_dependencies(
+        &mut self,
+        objects: &[&Value],
+        complete_owners: &HashSet<(String, u64)>,
+        owner_rows: &HashMap<(String, u64), Vec<DependencyRow>>,
+    ) {
+        for object in objects {
+            let Some(object_id) = object["id"].as_str() else {
+                continue;
+            };
+            let Ok(version) = epoch(object["version"].as_str().unwrap_or("")) else {
+                continue;
+            };
+            let owner_key = (object_id.to_owned(), version);
+            if !complete_owners.contains(&owner_key) {
+                continue;
+            }
+            let Some(all_rows) = owner_rows.get(&owner_key) else {
+                continue;
+            };
+            for entry in object["entries"].as_array().into_iter().flatten() {
+                let structure = &entry["effective_structure"];
+                if structure.is_null() || structure["kind"] == "query_example" {
+                    continue;
+                }
+                let path = entry["path"].as_str().unwrap_or("").to_owned();
+                let sel_key = (object_id.to_owned(), version, path.clone());
+                self.selected_deps.entry(sel_key).or_insert_with(|| {
+                    all_rows
+                        .iter()
+                        .filter(|row| path.is_empty() || row.entry_path == path)
+                        .cloned()
+                        .collect()
+                });
+            }
+        }
+    }
+
     pub async fn prefetch_in_tx(
         &mut self,
         tx: &mut AppTx<'_>,
@@ -87,12 +126,13 @@ impl TableBindingTxCache {
         if !table_ids.is_empty() {
             for (id, entry) in store::read_table_bindings_batch_in_tx(tx, ctx, &table_ids).await? {
                 match entry {
-                    Ok(mut table) => {
+                    Ok((mut table, ddl_plain_complete)) => {
                         let (names, complete) = columns(&table, &[]);
                         table["column_names"] = json!(names);
                         table["column_names_complete"] = json!(complete);
                         let ddl_fp = content_fingerprint("knowledge", &table, "ddl");
-                        self.tables.insert(id, Ok((table, ddl_fp)));
+                        self.tables
+                            .insert(id, Ok((table, ddl_fp, ddl_plain_complete)));
                     }
                     Err(code) => {
                         self.tables.insert(id, Err(code));
@@ -103,13 +143,13 @@ impl TableBindingTxCache {
         Ok(())
     }
 
-    pub fn cached_table_versions(&self) -> Vec<(String, u64)> {
+    pub fn cached_table_versions(&self) -> Vec<(String, u64, bool)> {
         self.tables
             .iter()
             .filter_map(|(id, entry)| {
-                let (table, _) = entry.as_ref().ok()?;
+                let (table, _, ddl_plain_complete) = entry.as_ref().ok()?;
                 let version = epoch(table["version"].as_str()?).ok()?;
-                Some((id.clone(), version))
+                Some((id.clone(), version, *ddl_plain_complete))
             })
             .collect()
     }
@@ -122,7 +162,7 @@ impl TableBindingTxCache {
     ) -> Result<(Value, String)> {
         if let Some(cached) = self.tables.get(id) {
             return match cached {
-                Ok(entry) => Ok(entry.clone()),
+                Ok((table, ddl_fp, _)) => Ok((table.clone(), ddl_fp.clone())),
                 Err(code) => Err(Error::new(code)),
             };
         }
@@ -133,7 +173,7 @@ impl TableBindingTxCache {
                 table["column_names_complete"] = json!(complete);
                 let ddl_fp = content_fingerprint("knowledge", &table, "ddl");
                 self.tables
-                    .insert(id.to_owned(), Ok((table.clone(), ddl_fp.clone())));
+                    .insert(id.to_owned(), Ok((table.clone(), ddl_fp.clone(), false)));
                 Ok((table, ddl_fp))
             }
             Err(error) if matches!(error.code, "not_available" | "invalid_input") => {
@@ -163,7 +203,7 @@ impl TableBindingTxCache {
     }
 
     fn ddl_fingerprint(&self, table_id: &str, table: &Value) -> String {
-        if let Some(Ok((cached_table, fp))) = self.tables.get(table_id)
+        if let Some(Ok((cached_table, fp, _))) = self.tables.get(table_id)
             && cached_table["version"] == table["version"]
         {
             return fp.clone();
