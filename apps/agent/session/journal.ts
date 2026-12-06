@@ -1,5 +1,5 @@
 import { SessionManager, type FileEntry } from '@earendil-works/pi-coding-agent';
-import { constants, mkdirSync, lstatSync, fstatSync, chmodSync, fchmodSync, openSync, closeSync, readFileSync, writeFileSync, fsyncSync, linkSync, unlinkSync, existsSync } from 'node:fs';
+import { constants, mkdirSync, lstatSync, fstatSync, chmodSync, fchmodSync, openSync, closeSync, readFileSync, writeFileSync, fsyncSync, linkSync, unlinkSync, existsSync, type Stats } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -9,6 +9,33 @@ const directory=resolve(fileURLToPath(new URL('../../../.local/pi-sessions/',imp
 const entryTypes=new Set(['message','model_change','thinking_level_change','usage','compaction','custom','custom_message','branch_summary','label','session_info','context_edit']);
 // 记录已完成权限校验与目录项 fsync 的日志路径及其 inode；若文件被删除重建或权限被改宽则重新加固并 fsync 目录。
 const syncedJournalInodes = new Map<string, number>();
+// 按活跃 SessionManager 复用只读 fd 执行 fsync，规避 macOS 每次 append 后重新 openSync 触发的系统文件扫描开销；
+// 仍保留 lstat/fstat 的符号链接、inode、0600 权限校验与真实 fsyncSync，并在 deliver 结束或上限淘汰时及时关闭。
+type JournalHandle = { path: string; fd: number; dev: number; ino: number; closed: boolean };
+const MAX_OPEN_JOURNAL_HANDLES = 64;
+const sessionHandles = new WeakMap<SessionManager, JournalHandle>();
+const openHandles = new Set<JournalHandle>();
+const handleRegistry = new FinalizationRegistry<JournalHandle>((handle) => {
+  if (handle.closed) return;
+  handle.closed = true;
+  openHandles.delete(handle);
+  closeSync(handle.fd);
+});
+
+function closeHandle(handle: JournalHandle) {
+  if (handle.closed) return;
+  handle.closed = true;
+  openHandles.delete(handle);
+  handleRegistry.unregister(handle);
+  closeSync(handle.fd);
+}
+
+export function closeSessionJournal(manager: SessionManager) {
+  const handle = sessionHandles.get(manager);
+  if (!handle) return;
+  sessionHandles.delete(manager);
+  closeHandle(handle);
+}
 
 function privateDirectory() {
   try {
@@ -64,6 +91,12 @@ function openJournal(cwd:string,file:string,sessionId:string,leaf:string|null) {
   if(leaf===null)manager.resetLeaf();else manager.branch(leaf);
   return {manager,entries:verified};
 }
+function syncDirectoryEntry(path: string, ino: number) {
+  const root = openSync(dirname(path), constants.O_RDONLY);
+  try { fsyncSync(root); } finally { closeSync(root); }
+  if (syncedJournalInodes.size >= 256) syncedJournalInodes.clear();
+  syncedJournalInodes.set(path, ino);
+}
 function syncJournal(path:string, syncDirectory = false) {
   const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW);
   let stat: ReturnType<typeof fstatSync>;
@@ -78,12 +111,47 @@ function syncJournal(path:string, syncDirectory = false) {
   } finally {
     closeSync(fd);
   }
-  if (needsDirSync) {
-    const root=openSync(dirname(path),constants.O_RDONLY);
-    try{fsyncSync(root);}finally{closeSync(root);}
-    if (syncedJournalInodes.size >= 256) syncedJournalInodes.clear();
-    syncedJournalInodes.set(path, stat.ino);
+  if (needsDirSync) syncDirectoryEntry(path, stat.ino);
+}
+function syncSessionJournal(manager: SessionManager, path: string, pathStat: Stats) {
+  const existing = sessionHandles.get(manager);
+  if (existing && !existing.closed && existing.path === path && existing.dev === pathStat.dev && existing.ino === pathStat.ino) {
+    openHandles.delete(existing);
+    openHandles.add(existing);
+    const fdStat = fstatSync(existing.fd);
+    const modeChanged = (fdStat.mode & 0o777) !== 0o600;
+    const inodeChanged = syncedJournalInodes.get(path) !== fdStat.ino;
+    if (modeChanged) fchmodSync(existing.fd, 0o600);
+    fsyncSync(existing.fd);
+    if (modeChanged || inodeChanged) syncDirectoryEntry(path, fdStat.ino);
+    return;
   }
+  if (existing) {
+    sessionHandles.delete(manager);
+    closeHandle(existing);
+  }
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  let fdStat: ReturnType<typeof fstatSync>;
+  try {
+    fdStat = fstatSync(fd);
+    if (!fdStat.isFile()) throw new Error('checkpoint_storage_invalid');
+    const modeChanged = (fdStat.mode & 0o777) !== 0o600;
+    const inodeChanged = syncedJournalInodes.get(path) !== fdStat.ino;
+    if (modeChanged) fchmodSync(fd, 0o600);
+    fsyncSync(fd);
+    if (modeChanged || inodeChanged) syncDirectoryEntry(path, fdStat.ino);
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+  if (openHandles.size >= MAX_OPEN_JOURNAL_HANDLES) {
+    const oldest = openHandles.values().next().value;
+    if (oldest) closeHandle(oldest);
+  }
+  const handle: JournalHandle = { path, fd, dev: fdStat.dev, ino: fdStat.ino, closed: false };
+  openHandles.add(handle);
+  handleRegistry.register(manager, handle, handle);
+  sessionHandles.set(manager, handle);
 }
 export function createStoredSession(cwd:string) {
   return SessionManager.create(cwd,privateDirectory());
@@ -112,13 +180,18 @@ export function storedReference(manager:SessionManager,verifyPersisted=false) {
   const file=manager.getSessionFile();
   if(!manager.isPersisted()||!file)return null;
   if(dirname(file)!==privateDirectory())throw new Error('checkpoint_storage_invalid');
-  if(!existsSync(file)) {
+  let pathStat: Stats;
+  try {
+    pathStat = lstatSync(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     // Pi尚无user/assistant时不会创建文件；此时只导出很小的初始化状态。
     if(manager.getEntries().some(entry=>entry.type==='message'&&['user','assistant'].includes(entry.message.role)))throw new Error('checkpoint_storage_missing');
     return null;
   }
+  if (!pathStat.isFile() || pathStat.isSymbolicLink()) throw new Error('checkpoint_storage_invalid');
   // 正常运行由SDK同步追加；异常出口才核内存leaf是否实际落盘。
   if(verifyPersisted)openJournal(manager.getCwd(),basename(file),manager.getSessionId(),manager.getLeafId());
-  syncJournal(file);
+  syncSessionJournal(manager, file, pathStat);
   return {kind:'pi_session' as const,file:basename(file),session_id:manager.getSessionId()};
 }

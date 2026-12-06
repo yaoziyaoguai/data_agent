@@ -1,7 +1,9 @@
 import { SessionManager, VERSION, type SessionEntry } from '@earendil-works/pi-coding-agent';
 import type { AnswerPartReference, Checkpoint, DataToolOutcome } from '../../../packages/contracts/generated/boundary.ts';
 import { validateContract } from '../../../packages/contracts/validate.ts';
-import { createStoredSession, importStoredSession, openStoredSession, storedReference } from './journal.ts';
+import { closeSessionJournal, createStoredSession, importStoredSession, openStoredSession, storedReference } from './journal.ts';
+
+export { closeSessionJournal };
 
 export const RECOVERY_NOTICE = '[宿主恢复原输入]';
 

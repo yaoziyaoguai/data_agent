@@ -27,7 +27,7 @@ import { taskTool } from "../tools/update-analysis-task.ts";
 import { selectedSkillResources } from "./skills.ts";
 import { resources } from "./resources.ts";
 import { workspaceContext, applyDeliveryContext } from "./workspace-context.ts";
-import { restoreCheckpoint, restoreAdoptedSteps, exportCheckpoint, RECOVERY_NOTICE } from "./checkpoint.ts";
+import { closeSessionJournal, restoreCheckpoint, restoreAdoptedSteps, exportCheckpoint, RECOVERY_NOTICE } from "./checkpoint.ts";
 import { outputStream } from "./output-stream.ts";
 import { renderedStream } from "./render.ts";
 import { estimateFixedContextTokens, estimateRequestBytes } from "./request-size.ts";
@@ -141,9 +141,24 @@ export async function deliver(
       () => Boolean(projection?.hasPendingReset()))
     : null;
   // 复用Pi公开loadout；未开放的工具不作为当前固定成本重复预留，发送硬门仍核实际协议。
+  let cachedActiveToolNames: string[] | undefined;
+  let cachedActiveTools: Tool[] | undefined;
   const activeTools = (): Tool[] => {
+    const allTools = data?.tools ?? [];
     const names = activeSession?.getActiveToolNames();
-    return names ? (data?.tools ?? []).filter(tool => names.includes(tool.name)) : data?.tools ?? [];
+    if (!names) return allTools;
+    if (
+      cachedActiveToolNames &&
+      cachedActiveTools &&
+      cachedActiveToolNames.length === names.length &&
+      cachedActiveToolNames.every((name, index) => name === names[index])
+    ) {
+      return cachedActiveTools;
+    }
+    const activeSet = new Set(names);
+    cachedActiveToolNames = [...names];
+    cachedActiveTools = allTools.filter(tool => activeSet.has(tool.name));
+    return cachedActiveTools;
   };
   // 通知答案按成功回执实际采用的query匹配，不看之后route的活动版本。
   const notificationAnswer = () => {
@@ -607,6 +622,7 @@ export async function deliver(
   } finally {
     signal.removeEventListener("abort", abort);
     session.dispose();
+    closeSessionJournal(manager);
     await output.close();
   }
 }
