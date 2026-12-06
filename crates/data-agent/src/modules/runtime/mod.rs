@@ -11,10 +11,14 @@ mod store;
 mod tool_ledger;
 pub use budgets::{issue_model_call_in_tx, open_budget_scope_in_tx, settle_model_call_in_tx};
 pub use checkpoints::bind_delivery_checkpoint_in_tx;
-pub use checkpoints::{DeliveryHistory, save_checkpoint_in_tx};
+pub use checkpoints::{
+    DeliveryHistory, read_run_authority_sources_in_tx, save_checkpoint_in_tx,
+    save_checkpoint_owned_in_tx, save_run_authority_in_tx,
+};
 pub use model_calls::{
-    configure_embedding_trial, configure_trial, ensure_default_trial, finalize_model_call_in_tx,
-    reserve_maintenance_in_tx, reserve_model_call_in_tx, send_model_call_in_tx,
+    configure_embedding_trial, configure_trial, ensure_default_trial, ensure_default_trial_in_tx,
+    finalize_model_call_in_tx, reserve_maintenance_in_tx, reserve_model_call_checked_in_tx,
+    reserve_model_call_in_tx, send_model_call_checked_in_tx, send_model_call_in_tx,
     settle_maintenance_in_tx,
 };
 pub(crate) use outputs::ANSWER_SEPARATOR;
@@ -50,7 +54,7 @@ pub use tool_ledger::{
     read_search_cursor_in_tx, record_tool_receipt_in_tx, register_tool_call_in_tx,
 };
 
-pub use tool_ledger::register_named_tool_in_tx;
+pub use tool_ledger::{register_named_tool_in_tx, register_tool_full_in_tx};
 
 pub use store::assert_tools_settled_in_tx;
 pub use store::{read_authority_in_tx, save_authority_in_tx};

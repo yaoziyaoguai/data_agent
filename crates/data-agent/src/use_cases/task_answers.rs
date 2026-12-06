@@ -183,8 +183,9 @@ pub(super) async fn single_answer_in_tx(
         (task, scope)
     };
     validate_sources_in_tx(tx, ctx, &conv.id, &scope, &sources, checked).await?;
-    let mut authority =
-        super::context_authority::generated_text_authority_in_tx(tx, &run.id).await?;
+    let mut authority = super::context_authority::generated_text_authority_from_snapshot(
+        run.authority_snapshot.as_ref(),
+    )?;
     if notification.is_none() {
         validate_sources_in_tx(tx, ctx, &conv.id, &scope, &authority, checked).await?;
     }
@@ -229,8 +230,9 @@ pub(super) async fn rendered_answer_in_tx(
         (task, scope)
     };
     validate_sources_in_tx(tx, ctx, &conv.id, &scope, &sources, checked).await?;
-    let mut authority =
-        super::context_authority::generated_text_authority_in_tx(tx, &run.id).await?;
+    let mut authority = super::context_authority::generated_text_authority_from_snapshot(
+        run.authority_snapshot.as_ref(),
+    )?;
     if notification.is_none() {
         validate_sources_in_tx(tx, ctx, &conv.id, &scope, &authority, checked).await?;
     }
@@ -259,6 +261,9 @@ pub(super) async fn covered_notification_in_tx(
     adopted: &[(String, &'static str)],
     checked: &super::context_authority::CheckedTextResults,
 ) -> Result<Option<Value>> {
+    if adopted.is_empty() {
+        return Ok(None);
+    }
     let Some(query) = notification_in_tx(tx, ctx, conv, run).await? else {
         return Ok(None);
     };
@@ -340,7 +345,9 @@ pub(super) async fn register_in_tx(
     let task_ref = json!({"task_id":task,"condition_version":version.to_string()});
     let scope = scope_in_tx(tx, &conv.id, &task_ref).await?;
     let current = analysis::read_task_in_tx(tx, &conv.id, &task).await?;
-    let authority = super::context_authority::generated_text_authority_in_tx(tx, &run.id).await?;
+    let authority = super::context_authority::generated_text_authority_from_snapshot(
+        run.authority_snapshot.as_ref(),
+    )?;
     Ok(Some(json!({
         "handoff":handoff,
         "reference":{"task_ref":task_ref,"finalized_by_sdk_tool_call_id":sdk,
@@ -362,14 +369,13 @@ pub(super) async fn references_in_tx(
 
 // 无parts自然提交只结清单一任务，或恢复链上将被结清任务的范围确实一致；
 // 未声明范围不视为一致，显式null只与null一致，集合不同即拒绝。
-pub(super) async fn assert_natural_scope_in_tx(
+pub(super) async fn assert_natural_scope_with_refs_in_tx(
     tx: &mut AppTx<'_>,
     conv: &conversations::LockedConversation,
-    run: &runtime::LockedRun,
+    refs: &[Value],
 ) -> Result<()> {
-    let refs = runtime::delivery_task_refs_in_tx(tx, run).await?;
     let mut settled: Vec<String> = Vec::new();
-    for reference in &refs {
+    for reference in refs {
         let task_id = reference["task_id"]
             .as_str()
             .ok_or(Error::new("invalid_input"))?;
@@ -406,6 +412,19 @@ pub(super) async fn assert_natural_scope_in_tx(
     Ok(())
 }
 
+pub(super) async fn collect_run_result_keys_in_tx(
+    tx: &mut AppTx<'_>,
+    run_id: &str,
+    cid: &str,
+) -> Result<std::collections::BTreeSet<super::context_authority::ResultKey>> {
+    let authorities = runtime::read_run_authority_sources_in_tx(tx, run_id, cid).await?;
+    let mut keys = std::collections::BTreeSet::new();
+    for snapshot in &authorities {
+        keys.extend(super::context_authority::result_keys(snapshot, false)?);
+    }
+    Ok(keys)
+}
+
 pub(super) async fn check_results_with_cid(
     pool: &MySqlPool,
     ctx: &AccessContext,
@@ -414,26 +433,7 @@ pub(super) async fn check_results_with_cid(
 ) -> Result<super::context_authority::CheckedTextResults> {
     let mut tx = AppTx::begin(pool).await?;
     conversations::assert_readable_in_tx(&mut tx, ctx, cid).await?;
-    let run = runtime::lock_run_in_tx(&mut tx, run_id, cid).await?;
-    let mut authorities: Vec<Value> = runtime::read_answer_handoffs_in_tx(&mut tx, &run)
-        .await?
-        .into_iter()
-        .map(|v| v["authority"].clone())
-        .collect();
-    authorities.push(
-        runtime::read_authority_in_tx(&mut tx, run_id)
-            .await?
-            .ok_or(Error::new("stale_context"))?,
-    );
-    for control in runtime::control_deliveries_in_tx(&mut tx, &run).await? {
-        if let Some(authority) = control.get("text_authority") {
-            authorities.push(authority.clone());
-        }
-    }
-    let mut keys = std::collections::BTreeSet::new();
-    for snapshot in &authorities {
-        keys.extend(super::context_authority::result_keys(snapshot, false)?);
-    }
+    let keys = collect_run_result_keys_in_tx(&mut tx, run_id, cid).await?;
     if keys.is_empty() {
         tx.commit().await?;
         return Ok(super::context_authority::CheckedTextResults::default());

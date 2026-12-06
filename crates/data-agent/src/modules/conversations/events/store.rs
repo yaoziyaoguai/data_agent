@@ -167,19 +167,50 @@ pub async fn append_event_in_tx(
     event_type: &str,
     payload: Value,
 ) -> Result<Value> {
+    use std::sync::atomic::Ordering;
     current(tx, locked)?;
-    if let Some(row)=sqlx::query("SELECT event_seq,event_type,payload FROM conversation_events WHERE event_id=? AND conversation_id=?").bind(event_id).bind(&locked.id).fetch_optional(tx.connection()).await? {
-  if row.get::<String,_>("event_type")!=event_type || row.get::<sqlx::types::Json<Value>,_>("payload").0!=payload {return Err(Error::new("idempotency_conflict"));}
-  return Ok(json!({"event_seq":row.get::<u64,_>("event_seq").to_string()}));
- }
-    // 利用 MySQL LAST_INSERT_ID(event_seq+1) 在 OK 包直接带回新序号，省去一次 SELECT 往返。
-    let updated =
-        sqlx::query("UPDATE conversations SET event_seq=LAST_INSERT_ID(event_seq+1) WHERE id=?")
-            .bind(&locked.id)
-            .execute(tx.connection())
-            .await?;
-    let seq = updated.last_insert_id();
-    sqlx::query("INSERT INTO conversation_events(event_id,conversation_id,event_seq,event_type,payload) VALUES(?,?,?,?,?)").bind(event_id).bind(&locked.id).bind(seq).bind(event_type).bind(sqlx::types::Json(&payload)).execute(tx.connection()).await?;
+    // 借已持有的 conversations 行锁直接顺序插入，仅在唯一键冲突(1062)时回查幂等记录，省去常规路径的预查 SELECT。
+    let seq = locked.event_seq.load(Ordering::Relaxed) + 1;
+    let inserted = sqlx::query(
+        "INSERT INTO conversation_events(event_id,conversation_id,event_seq,event_type,payload) VALUES(?,?,?,?,?)",
+    )
+    .bind(event_id)
+    .bind(&locked.id)
+    .bind(seq)
+    .bind(event_type)
+    .bind(sqlx::types::Json(&payload))
+    .execute(tx.connection())
+    .await;
+    if let Err(error) = inserted {
+        if !error.as_database_error().is_some_and(|e| {
+            e.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+                .is_some_and(|e| e.number() == 1062)
+        }) {
+            return Err(error.into());
+        }
+        let Some(row) = sqlx::query(
+            "SELECT event_seq,event_type,payload FROM conversation_events WHERE event_id=? AND conversation_id=?",
+        )
+        .bind(event_id)
+        .bind(&locked.id)
+        .fetch_optional(tx.connection())
+        .await?
+        else {
+            return Err(Error::new("idempotency_conflict"));
+        };
+        if row.get::<String, _>("event_type") != event_type
+            || row.get::<sqlx::types::Json<Value>, _>("payload").0 != payload
+        {
+            return Err(Error::new("idempotency_conflict"));
+        }
+        return Ok(json!({"event_seq":row.get::<u64,_>("event_seq").to_string()}));
+    }
+    locked.event_seq.store(seq, Ordering::Relaxed);
+    sqlx::query("UPDATE conversations SET event_seq=? WHERE id=?")
+        .bind(seq)
+        .bind(&locked.id)
+        .execute(tx.connection())
+        .await?;
     let event = json!({"schema_version":1,"event_seq":seq.to_string(),"event_id":event_id,"conversation_id":locked.id,"type":event_type,"payload":payload});
     tx.notify(Change::Timeline {
         scope: locked.live_scope(),
@@ -270,12 +301,31 @@ pub async fn output_event_range_readable_in_tx(
 
 pub async fn last_event_seq_in_tx(tx: &mut AppTx<'_>, locked: &LockedConversation) -> Result<u64> {
     current(tx, locked)?;
-    Ok(
-        sqlx::query_scalar("SELECT event_seq FROM conversations WHERE id=?")
-            .bind(&locked.id)
-            .fetch_one(tx.connection())
-            .await?,
-    )
+    Ok(locked.event_seq.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// 批量判断会话对当前用户仍可见（未删除、属当前空间）；供跨会话列表过滤死链。
+pub async fn visible_ids_in_tx(
+    tx: &mut AppTx<'_>,
+    context: &AccessContext,
+    ids: &[String],
+) -> Result<std::collections::HashSet<String>> {
+    if ids.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let mut sql =
+        sqlx::QueryBuilder::<sqlx::MySql>::new("SELECT id FROM conversations WHERE owner_id=");
+    sql.push_bind(&context.user_id)
+        .push(" AND space_id=")
+        .push_bind(&context.space_id)
+        .push(" AND deleted=0 AND id IN (");
+    let mut separated = sql.separated(", ");
+    for id in ids {
+        separated.push_bind(id);
+    }
+    separated.push_unseparated(")");
+    let rows: Vec<String> = sql.build_query_scalar().fetch_all(tx.connection()).await?;
+    Ok(rows.into_iter().collect())
 }
 
 // 模型回看只返回未撤回的用户输入；旧助手、工具正文可能已依赖失效资料。

@@ -5,14 +5,15 @@ pub(super) async fn query(
     tx: &mut AppTx<'_>,
     ctx: &AccessContext,
     conv: &conversations::LockedConversation,
-    run: &runtime::LockedRun,
+    run: &mut runtime::LockedRun,
     args: &Value,
     external: Option<&Value>,
     source_gate: Option<&super::super::source_limits::SourceGate>,
     text_results: &super::super::context_authority::CheckedTextResults,
-) -> Result<Value> {
+) -> Result<(Value, bool)> {
     let qid = text(args, "query_id")?;
-    let mut q = queries::read_in_tx(tx, ctx, qid).await?;
+    let (mut q, confirmation_message_id) =
+        queries::read_with_confirmation_in_tx(tx, ctx, qid).await?;
     if q["conversation_id"] != conv.id {
         return Err(Error::new("not_available"));
     }
@@ -48,13 +49,14 @@ pub(super) async fn query(
             return Err(Error::new("source_not_allowed"));
         }
     }
+    let mut dirty = false;
     if let super::super::query_workflow::ProtectedText::Current(authority) = &outcome {
-        super::super::context_authority::merge_run_in_tx(tx, &run.id, authority).await?;
+        dirty |= super::super::context_authority::merge_run_snapshot(run, authority)?;
     }
-    Ok(match outcome {
+    let value = match outcome {
         super::super::query_workflow::ProtectedText::Current(_) => {
             if q["execution_state"] == "succeeded"
-                && queries::is_confirmation_message_in_tx(tx, ctx, qid, &run.message_id).await?
+                && confirmation_message_id.as_deref() == Some(run.message_id.as_str())
             {
                 // 快查询也只在已有的结果交付轮解释，避免执行轮与结果通知重复作答。
                 json!({"query":q,"results":null,"hint":"本消息刚提交的查询已完成。请结束本轮，系统会自动交付结果并续接解释；不要继续轮询或在本轮推断结果。"})
@@ -63,12 +65,10 @@ pub(super) async fn query(
             }
         }
         super::super::query_workflow::ProtectedText::Historical { entry, conditions } => {
-            super::super::context_authority::merge_run_in_tx(
-                tx,
-                &run.id,
+            dirty |= super::super::context_authority::merge_run_snapshot(
+                run,
                 &super::super::historical_analysis::carrying(&entry),
-            )
-            .await?;
+            )?;
             let content = json!({"sql":q["sql"],"parameters":q["parameters"],
                         "summary":q["summary"],"semantic_resolution":q["semantic_resolution"],
                         "conditions":conditions});
@@ -85,7 +85,8 @@ pub(super) async fn query(
             q = super::super::query_workflow::control_projection(q)?;
             json!({"query":q,"results":null,"hint":"查询正文来源已失效或缺少完整记录；只返回原状态，可停止查询，不能据此确认执行或恢复旧正文。"})
         }
-    })
+    };
+    Ok((value, dirty))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -93,12 +94,12 @@ pub(super) async fn read_report(
     tx: &mut AppTx<'_>,
     ctx: &AccessContext,
     conv: &conversations::LockedConversation,
-    run: &runtime::LockedRun,
+    run: &mut runtime::LockedRun,
     args: &Value,
     external: Option<&Value>,
     source_gate: Option<&super::super::source_limits::SourceGate>,
     text_results: &super::super::context_authority::CheckedTextResults,
-) -> Result<Value> {
+) -> Result<(Value, bool)> {
     let checked = external.ok_or(Error::new("invalid_evidence"))?;
     let text_authority = super::super::analysis_reports::assert_page_in_tx(
         tx,
@@ -115,16 +116,14 @@ pub(super) async fn read_report(
     {
         return Err(Error::new("source_not_allowed"));
     }
-    super::super::context_authority::merge_run_in_tx(tx, &run.id, &text_authority).await?;
+    let mut dirty = super::super::context_authority::merge_run_snapshot(run, &text_authority)?;
     if checked["page"]["status"] == "available" {
-        super::super::context_authority::merge_run_in_tx(
-            tx,
-            &run.id,
+        dirty |= super::super::context_authority::merge_run_snapshot(
+            run,
             &super::super::context_authority::from_sources(&checked["sources"])?,
-        )
-        .await?;
+        )?;
     }
-    Ok(checked["page"].clone())
+    Ok((checked["page"].clone(), dirty))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -132,12 +131,12 @@ pub(super) async fn save_report(
     tx: &mut AppTx<'_>,
     ctx: &AccessContext,
     conv: &conversations::LockedConversation,
-    run: &runtime::LockedRun,
+    run: &mut runtime::LockedRun,
     operation: &str,
     args: &Value,
     external: Option<&Value>,
     text_results: &super::super::context_authority::CheckedTextResults,
-) -> Result<Value> {
+) -> Result<(Value, bool)> {
     conversations::assert_routed_in_tx(tx, conv, &run.message_id).await?;
     if !conversations::message_task_ids_in_tx(tx, conv, &run.message_id)
         .await?
@@ -161,13 +160,11 @@ pub(super) async fn save_report(
     )
     .await?;
     let adopted = super::super::analysis_reports::sources(evidence)?;
-    super::super::context_authority::merge_run_in_tx(
-        tx,
-        &run.id,
+    let dirty = super::super::context_authority::merge_run_snapshot(
+        run,
         &super::super::context_authority::from_sources(&adopted)?,
-    )
-    .await?;
+    )?;
     conversations::append_event_in_tx(tx, conv, &id(), "analysis_report_saved", receipt.clone())
         .await?;
-    Ok(receipt)
+    Ok((receipt, dirty))
 }

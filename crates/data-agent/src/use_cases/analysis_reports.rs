@@ -67,6 +67,7 @@ async fn load_evidence_queries_in_tx(
     ctx: &AccessContext,
     cid: &str,
     evidence: &[Value],
+    verify_evidence_rows: bool,
 ) -> Result<HashMap<String, Value>> {
     let mut conditions_cache: HashMap<(String, u64), Value> = HashMap::new();
     let mut query_ids = BTreeSet::new();
@@ -75,10 +76,12 @@ async fn load_evidence_queries_in_tx(
         if reference["conversation_id"] != cid {
             return Err(Error::new("invalid_evidence"));
         }
-        let current =
-            analysis::read_evidence_in_tx(tx, ctx, text(reference, "evidence_id")?).await?;
-        if current != *item {
-            return Err(Error::new("invalid_evidence"));
+        if verify_evidence_rows {
+            let current =
+                analysis::read_evidence_in_tx(tx, ctx, text(reference, "evidence_id")?).await?;
+            if current != *item {
+                return Err(Error::new("invalid_evidence"));
+            }
         }
         let task_id = text(reference, "task_id")?;
         let cond_ver = epoch(text(reference, "condition_version")?)?;
@@ -124,7 +127,7 @@ pub(super) async fn check_evidence_in_tx(
     checked_text: &super::context_authority::CheckedTextResults,
 ) -> Result<Value> {
     let items = evidence.as_array().ok_or(Error::new("invalid_evidence"))?;
-    let loaded = load_evidence_queries_in_tx(tx, ctx, cid, items).await?;
+    let loaded = load_evidence_queries_in_tx(tx, ctx, cid, items, true).await?;
     if !loaded.is_empty() {
         conversations::assert_readable_in_tx(tx, ctx, cid).await?;
     }
@@ -179,39 +182,52 @@ async fn check_report_history_loaded_in_tx(
     cid: &str,
     report: &Value,
     include_query_refs: bool,
-) -> Result<HashMap<String, Value>> {
+) -> Result<(HashMap<String, Value>, Value)> {
     let items = report["evidence"]
         .as_array()
         .ok_or(Error::new("invalid_evidence"))?;
-    let loaded = load_evidence_queries_in_tx(tx, ctx, cid, items).await?;
+    let loaded = load_evidence_queries_in_tx(tx, ctx, cid, items, true).await?;
+    let mut report_refs = Vec::new();
+    let mut seen_report = HashSet::new();
     let mut all_refs = Vec::new();
-    let mut seen_refs = HashSet::new();
-    let mut push_refs = |refs: &Value| -> Result<()> {
+    let mut seen_all = HashSet::new();
+    let mut push_report = |refs: &Value| -> Result<()> {
         for r in refs.as_array().ok_or(Error::new("invalid_input"))? {
-            if seen_refs.insert(fingerprint(r)) {
+            let fp = fingerprint(r);
+            if seen_report.insert(fp.clone()) {
+                report_refs.push(r.clone());
+            }
+            if seen_all.insert(fp) {
                 all_refs.push(r.clone());
             }
         }
         Ok(())
     };
     for item in items {
-        push_refs(&item["conditions"]["knowledge_refs"])?;
-        push_refs(&item["validated_sources"]["knowledge_refs"])?;
+        push_report(&item["conditions"]["knowledge_refs"])?;
+        push_report(&item["validated_sources"]["knowledge_refs"])?;
         for finding in item["findings"]
             .as_array()
             .ok_or(Error::new("invalid_evidence"))?
         {
-            push_refs(&finding["knowledge_refs"])?;
+            push_report(&finding["knowledge_refs"])?;
         }
     }
     if include_query_refs {
         for query in loaded.values() {
-            push_refs(&query["knowledge_refs"])?;
+            for r in query["knowledge_refs"]
+                .as_array()
+                .ok_or(Error::new("invalid_input"))?
+            {
+                if seen_all.insert(fingerprint(r)) {
+                    all_refs.push(r.clone());
+                }
+            }
         }
     }
     // 汇总整份报告的知识引用后单批核验，去重同对象与共享来源查询。
     super::knowledge::history_check_refs_in_tx(tx, ctx, &Value::Array(all_refs)).await?;
-    Ok(loaded)
+    Ok((loaded, Value::Array(report_refs)))
 }
 
 pub(super) async fn check_report_history_in_tx(
@@ -225,18 +241,16 @@ pub(super) async fn check_report_history_in_tx(
         .map(|_| ())
 }
 
-/// 读取已有依据与结果不会创建查询；网络检查在事务外，正式保存前重新核对同一引用。
-pub async fn validate_sources(
-    pool: &MySqlPool,
+pub(super) use chart_results::PreparedReportSources;
+
+pub(super) async fn prepare_sources_in_tx(
+    tx: &mut AppTx<'_>,
     ctx: &AccessContext,
     cid: &str,
     input: &Value,
-    checked_text: &mut super::context_authority::CheckedTextResults,
-) -> Result<Value> {
-    let mut tx = AppTx::begin(pool).await?;
-    conversations::assert_readable_in_tx(&mut tx, ctx, cid).await?;
+) -> Result<PreparedReportSources> {
     analysis::assert_current_in_tx(
-        &mut tx,
+        tx,
         cid,
         text(input, "task_id")?,
         epoch(text(input, "condition_version")?)?,
@@ -248,15 +262,12 @@ pub async fn validate_sources(
         .ok_or(Error::new("invalid_input"))?
     {
         evidence_items.push(
-            analysis::read_evidence_in_tx(
-                &mut tx,
-                ctx,
-                id.as_str().ok_or(Error::new("invalid_input"))?,
-            )
-            .await?,
+            analysis::read_evidence_in_tx(tx, ctx, id.as_str().ok_or(Error::new("invalid_input"))?)
+                .await?,
         );
     }
-    let loaded = load_evidence_queries_in_tx(&mut tx, ctx, cid, &evidence_items).await?;
+    // 刚在同事务内按 evidence_ids 读出依据行，跳过第二次重复读 analysis_evidence。
+    let loaded = load_evidence_queries_in_tx(tx, ctx, cid, &evidence_items, false).await?;
     let evidence = json!(evidence_items);
     let adopted = sources(&evidence)?;
     let mut all_refs = Vec::new();
@@ -279,42 +290,40 @@ pub async fn validate_sources(
             all_refs.push(r.clone());
         }
     }
-    super::knowledge::check_refs_in_tx(&mut tx, ctx, &Value::Array(all_refs)).await?;
+    super::knowledge::check_refs_in_tx(tx, ctx, &Value::Array(all_refs)).await?;
     let prepared_charts =
-        chart_results::prepare_save_charts_in_tx(&mut tx, ctx, &adopted, &input["charts"], &loaded)
+        chart_results::prepare_save_charts_in_tx(tx, ctx, &adopted, &input["charts"], &loaded)
             .await?;
-    tx.commit().await?;
+    Ok(PreparedReportSources {
+        evidence,
+        adopted,
+        prepared_charts,
+    })
+}
 
-    let mut pairs = Vec::new();
-    let mut seen_pairs = BTreeSet::new();
-    for reference in adopted["result_dependencies"]
-        .as_array()
-        .ok_or(Error::new("invalid_input"))?
-    {
-        let qid = text(reference, "query_id")?.to_owned();
-        let result_ref = text(reference, "result_ref")?.to_owned();
-        if seen_pairs.insert((qid.clone(), result_ref.clone())) {
-            pairs.push((qid, result_ref));
-        }
-    }
-    let verdicts = super::context_authority::check_platform_authorities(&ctx.user_id, &pairs).await;
-    for (qid, result_ref) in &pairs {
-        match verdicts.get(&(qid.clone(), result_ref.clone())) {
-            Some(Ok(())) => checked_text.record_result(qid, result_ref),
-            Some(Err(error))
-                if super::personal_assets::unavailable_text(error)
-                    || error.code == "invalid_evidence" =>
-            {
-                checked_text.record_platform_verdict(qid, result_ref, Some(error.code));
-                checked_text.record_checked_result((qid.clone(), result_ref.clone(), false), false);
-                return Err(Error::new("stale_context"));
-            }
-            Some(Err(error)) => return Err(Error::new(error.code)),
-            None => return Err(Error::new("unavailable")),
-        }
-    }
-    chart_results::fetch_save_charts(pool, ctx, &input["charts"], &prepared_charts).await?;
-    Ok(evidence)
+pub(super) async fn finish_validate_sources(
+    pool: &MySqlPool,
+    ctx: &AccessContext,
+    input: &Value,
+    prepared: PreparedReportSources,
+    checked_text: &mut super::context_authority::CheckedTextResults,
+) -> Result<Value> {
+    chart_results::finish_validate_report_sources(pool, ctx, input, prepared, checked_text).await
+}
+
+/// 读取已有依据与结果不会创建查询；网络检查在事务外，正式保存前重新核对同一引用。
+pub async fn validate_sources(
+    pool: &MySqlPool,
+    ctx: &AccessContext,
+    cid: &str,
+    input: &Value,
+    checked_text: &mut super::context_authority::CheckedTextResults,
+) -> Result<Value> {
+    let mut tx = AppTx::begin(pool).await?;
+    conversations::assert_readable_in_tx(&mut tx, ctx, cid).await?;
+    let prepared = prepare_sources_in_tx(&mut tx, ctx, cid, input).await?;
+    tx.commit().await?;
+    finish_validate_sources(pool, ctx, input, prepared, checked_text).await
 }
 
 pub struct ReportWrite<'a> {
@@ -430,10 +439,9 @@ async fn read_view(
 ) -> Result<Value> {
     let mut tx = AppTx::begin(pool).await?;
     conversations::assert_readable_in_tx(&mut tx, ctx, cid).await?;
-    let _task = analysis::read_task_in_tx(&mut tx, cid, task_id).await?;
     let report = analysis::read_report_in_tx(&mut tx, ctx, cid, task_id).await?;
     let reference = report["reference"].clone();
-    let loaded_queries =
+    let (loaded_queries, report_history_refs) =
         match check_report_history_loaded_in_tx(&mut tx, ctx, cid, &report, true).await {
             Ok(loaded) => loaded,
             Err(error) if revoked_source(&error) => {
@@ -473,7 +481,7 @@ async fn read_view(
         };
     tx.commit().await?;
 
-    // 全部实际来源包含标题、条件等间接来源；平台权限单请求内去重并发核验一次。
+    // 并发重叠平台权限核验与只读图表结果预拉取；先完成全部权威判定，撤权立即整份隐藏、过期丢弃对应图表。
     let authority = &projection["actual_sources"]["authority"];
     let keys = super::context_authority::result_keys(authority, true)?;
     let mut pending_pairs = Vec::new();
@@ -485,21 +493,20 @@ async fn read_view(
             pending_pairs.push((qid.clone(), result_ref.clone()));
         }
     }
-    if !pending_pairs.is_empty() {
-        let verdicts =
-            super::context_authority::check_platform_authorities(&ctx.user_id, &pending_pairs)
-                .await;
-        for ((qid, result_ref), verdict) in verdicts {
-            match verdict {
-                Ok(()) => checked_text.record_platform_verdict(&qid, &result_ref, None),
-                Err(error)
-                    if super::personal_assets::unavailable_text(&error)
-                        || error.code == "invalid_evidence" =>
-                {
-                    checked_text.record_platform_verdict(&qid, &result_ref, Some(error.code));
-                }
-                Err(error) => return Err(error),
+    let (verdicts, prefetched_charts) = tokio::join!(
+        super::context_authority::check_platform_authorities(&ctx.user_id, &pending_pairs),
+        chart_results::prefetch_display_charts(pool, ctx, charts, &prepared_charts)
+    );
+    for ((qid, result_ref), verdict) in verdicts {
+        match verdict {
+            Ok(()) => checked_text.record_platform_verdict(&qid, &result_ref, None),
+            Err(error)
+                if super::personal_assets::unavailable_text(&error)
+                    || error.code == "invalid_evidence" =>
+            {
+                checked_text.record_platform_verdict(&qid, &result_ref, Some(error.code));
             }
+            Err(error) => return Err(error),
         }
     }
     for (qid, result_ref, historical) in keys {
@@ -518,12 +525,12 @@ async fn read_view(
     if !checked_text.allows(authority, true) {
         return Ok(unavailable_view(&reference));
     }
-    let chart_results = match chart_results::fetch_display_charts(
-        pool,
+    let chart_results = match chart_results::finalize_display_charts(
         ctx,
         charts,
         &prepared_charts,
         checked_text,
+        prefetched_charts,
     )
     .await
     {
@@ -543,7 +550,13 @@ async fn read_view(
         &analysis::read_task_in_tx(&mut tx, cid, task_id).await?,
         &latest,
     );
-    if let Err(error) = check_report_history_in_tx(&mut tx, ctx, cid, &latest).await {
+    // 报告正文未变时，依据行、条件修订与已成功查询行均不可变，仅重核可变知识启停与撤权。
+    let history_check = if latest == report {
+        super::knowledge::history_check_refs_in_tx(&mut tx, ctx, &report_history_refs).await
+    } else {
+        check_report_history_in_tx(&mut tx, ctx, cid, &latest).await
+    };
+    if let Err(error) = history_check {
         tx.commit().await?;
         if revoked_source(&error) {
             return Ok(unavailable_view(&reference));

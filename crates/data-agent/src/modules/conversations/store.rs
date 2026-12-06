@@ -9,6 +9,10 @@ use crate::{
 };
 use serde_json::{Value, json};
 use sqlx::{MySqlPool, Row};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, AtomicU64},
+};
 
 pub async fn active_run_leases(pool: &MySqlPool) -> Result<Vec<String>> {
     Ok(sqlx::query_scalar("SELECT lease_owner FROM conversations WHERE lease_owner IS NOT NULL AND lease_until>UTC_TIMESTAMP(3) AND deleted=FALSE")
@@ -38,6 +42,11 @@ pub struct LockedConversation {
     pub deleted: bool,
     pub model_selection: Option<crate::contracts::generated::ModelSelection>,
     pub model_selection_version: u64,
+    // 持有 FOR UPDATE 锁期间与 conversations 行同步，消除事务内重复读序号/活动任务/时钟。
+    pub(super) event_seq: AtomicU64,
+    has_title: AtomicBool,
+    now_utc: String,
+    active_task: Mutex<Option<(String, u64)>>,
     transaction_id: String,
 }
 impl LockedConversation {
@@ -100,16 +109,8 @@ pub async fn assert_readable_in_tx(
 ) -> Result<()> {
     let available: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM conversations WHERE id=? AND owner_id=? AND space_id=? AND deleted=FALSE)",
-    )
-    .bind(cid)
-    .bind(&context.user_id)
-    .bind(&context.space_id)
-    .fetch_one(tx.connection())
-    .await?;
-    if !available {
-        return Err(Error::new("not_available"));
-    }
-    Ok(())
+    ).bind(cid).bind(&context.user_id).bind(&context.space_id).fetch_one(tx.connection()).await?;
+    available.then_some(()).ok_or(Error::new("not_available"))
 }
 pub async fn lock_for_cleanup_in_tx(
     tx: &mut AppTx<'_>,
@@ -117,7 +118,7 @@ pub async fn lock_for_cleanup_in_tx(
     cid: &str,
 ) -> Result<LockedConversation> {
     tx.lock_rank(1)?;
-    let row=sqlx::query("SELECT *,COALESCE(lease_until>UTC_TIMESTAMP(3),0) AS lease_valid FROM conversations WHERE id=? FOR UPDATE").bind(cid).fetch_optional(tx.connection()).await?.ok_or(Error::new("not_available"))?;
+    let row = sqlx::query("SELECT *,COALESCE(lease_until>UTC_TIMESTAMP(3),0) AS lease_valid,DATE_FORMAT(UTC_TIMESTAMP(3),'%Y-%m-%dT%H:%i:%s.%fZ') AS now_utc FROM conversations WHERE id=? FOR UPDATE").bind(cid).fetch_optional(tx.connection()).await?.ok_or(Error::new("not_available"))?;
     locked_conversation(tx, context, cid, &row)
 }
 
@@ -132,6 +133,9 @@ pub(super) fn locked_conversation(
     if owner_id != context.user_id || space_id != context.space_id {
         return Err(Error::new("not_available"));
     }
+    let active_task = row
+        .get::<Option<String>, _>("active_task_id")
+        .zip(row.get::<Option<u64>, _>("active_task_condition_version"));
     Ok(LockedConversation {
         id: cid.into(),
         owner_id,
@@ -145,6 +149,10 @@ pub(super) fn locked_conversation(
             .map(|v| crate::contracts::decode("ModelSelection", v.0))
             .transpose()?,
         model_selection_version: row.get("model_selection_version"),
+        event_seq: AtomicU64::new(row.get("event_seq")),
+        has_title: AtomicBool::new(row.get::<Option<String>, _>("title").is_some()),
+        now_utc: row.get("now_utc"),
+        active_task: Mutex::new(active_task),
         transaction_id: tx.id().into(),
     })
 }
@@ -279,10 +287,7 @@ pub async fn accept_message_in_tx(
     if !matches!(timezone.as_str(), "UTC" | "Asia/Shanghai") {
         return Err(Error::new("invalid_input"));
     }
-    let reference: String =
-        sqlx::query_scalar("SELECT DATE_FORMAT(UTC_TIMESTAMP(3),'%Y-%m-%dT%H:%i:%s.%fZ')")
-            .fetch_one(tx.connection())
-            .await?;
+    let reference = locked.now_utc.clone();
     let message = Message {
         id: id(),
         conversation_id: locked.id.clone(),
@@ -298,11 +303,16 @@ pub async fn accept_message_in_tx(
     };
     sqlx::query("INSERT INTO conversation_messages(id,conversation_id,owner_id,client_key,body,fingerprint,recovery_chain_id,budget_scope_id,request_id,reference_time_utc,business_timezone) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
  .bind(&message.id).bind(&locked.id).bind(&locked.owner_id).bind(key).bind(body).bind(fp).bind(&message.recovery_chain_id).bind(&message.budget_scope_id).bind(request_id).bind(&reference).bind(&timezone).execute(tx.connection()).await?;
-    sqlx::query("UPDATE conversations SET title=COALESCE(title,LEFT(?,240)) WHERE id=?")
-        .bind(body)
-        .bind(&locked.id)
-        .execute(tx.connection())
-        .await?;
+    if !locked
+        .has_title
+        .swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        sqlx::query("UPDATE conversations SET title=COALESCE(title,LEFT(?,240)) WHERE id=?")
+            .bind(body)
+            .bind(&locked.id)
+            .execute(tx.connection())
+            .await?;
+    }
     Ok(message)
 }
 pub async fn claim_turn_in_tx(
@@ -372,29 +382,6 @@ pub async fn commit_consumption_in_tx(
     sqlx::query("UPDATE conversation_messages SET disposition='consumed' WHERE id=? AND conversation_id=? AND disposition='pending'").bind(message_id).bind(&locked.id).execute(tx.connection()).await?;
     Ok(())
 }
-/// 批量判断会话对当前用户仍可见（未删除、属当前空间）；供跨会话列表过滤死链。
-pub async fn visible_ids_in_tx(
-    tx: &mut AppTx<'_>,
-    context: &AccessContext,
-    ids: &[String],
-) -> Result<std::collections::HashSet<String>> {
-    if ids.is_empty() {
-        return Ok(std::collections::HashSet::new());
-    }
-    let mut sql =
-        sqlx::QueryBuilder::<sqlx::MySql>::new("SELECT id FROM conversations WHERE owner_id=");
-    sql.push_bind(&context.user_id)
-        .push(" AND space_id=")
-        .push_bind(&context.space_id)
-        .push(" AND deleted=0 AND id IN (");
-    let mut separated = sql.separated(", ");
-    for id in ids {
-        separated.push_bind(id);
-    }
-    separated.push_unseparated(")");
-    let rows: Vec<String> = sql.build_query_scalar().fetch_all(tx.connection()).await?;
-    Ok(rows.into_iter().collect())
-}
 
 pub async fn fail_consumption_in_tx(
     tx: &mut AppTx<'_>,
@@ -437,12 +424,15 @@ pub async fn route_message_in_tx(
     applied: bool,
 ) -> Result<()> {
     current(tx, locked)?;
-    // 旧结果输入可能只有routed_task_id；覆盖前保留其原任务归属。
-    sqlx::query("INSERT IGNORE INTO conversation_message_tasks(message_id,task_id) SELECT id,routed_task_id FROM conversation_messages WHERE id=? AND conversation_id=? AND disposition='pending' AND routed_task_id IS NOT NULL").bind(message).bind(&locked.id).execute(tx.connection()).await?;
-    sqlx::query("UPDATE conversation_messages SET routed_task_id=COALESCE(?,routed_task_id),routing_state='routed',applied_to_task=applied_to_task OR ? WHERE id=? AND conversation_id=? AND disposition='pending'").bind(task).bind(applied).bind(message).bind(&locked.id).execute(tx.connection()).await?;
+    // 旧结果输入可能只有routed_task_id；合并保留旧任务与登记新任务为单次 INSERT IGNORE。
     if let Some(task) = task {
-        sqlx::query("INSERT IGNORE INTO conversation_message_tasks(message_id,task_id) SELECT id,? FROM conversation_messages WHERE id=? AND conversation_id=? AND disposition='pending'").bind(task).bind(message).bind(&locked.id).execute(tx.connection()).await?;
+        sqlx::query("INSERT IGNORE INTO conversation_message_tasks(message_id,task_id) SELECT id,routed_task_id FROM conversation_messages WHERE id=? AND conversation_id=? AND disposition='pending' AND routed_task_id IS NOT NULL UNION ALL SELECT id,? FROM conversation_messages WHERE id=? AND conversation_id=? AND disposition='pending'")
+            .bind(message).bind(&locked.id).bind(task).bind(message).bind(&locked.id).execute(tx.connection()).await?;
+    } else {
+        sqlx::query("INSERT IGNORE INTO conversation_message_tasks(message_id,task_id) SELECT id,routed_task_id FROM conversation_messages WHERE id=? AND conversation_id=? AND disposition='pending' AND routed_task_id IS NOT NULL")
+            .bind(message).bind(&locked.id).execute(tx.connection()).await?;
     }
+    sqlx::query("UPDATE conversation_messages SET routed_task_id=COALESCE(?,routed_task_id),routing_state='routed',applied_to_task=applied_to_task OR ? WHERE id=? AND conversation_id=? AND disposition='pending'").bind(task).bind(applied).bind(message).bind(&locked.id).execute(tx.connection()).await?;
     Ok(())
 }
 pub async fn confirmation_blocked_in_tx(tx: &mut AppTx<'_>, cid: &str) -> Result<bool> {
@@ -457,21 +447,11 @@ pub async fn active_task_ref_in_tx(
     locked: &LockedConversation,
 ) -> Result<Option<(String, u64)>> {
     current(tx, locked)?;
-    let row = sqlx::query(
-        "SELECT active_task_id,active_task_condition_version FROM conversations WHERE id=?",
-    )
-    .bind(&locked.id)
-    .fetch_one(tx.connection())
-    .await?;
-    Ok(
-        match (
-            row.get::<Option<String>, _>("active_task_id"),
-            row.get::<Option<u64>, _>("active_task_condition_version"),
-        ) {
-            (Some(task), Some(version)) => Some((task, version)),
-            _ => None,
-        },
-    )
+    Ok(locked
+        .active_task
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone())
 }
 
 pub async fn bind_active_task_in_tx(
@@ -481,6 +461,15 @@ pub async fn bind_active_task_in_tx(
     version: u64,
 ) -> Result<()> {
     current(tx, locked)?;
+    let same = locked
+        .active_task
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|(id, v)| id == task && *v == version);
+    if same {
+        return Ok(());
+    }
     sqlx::query(
         "UPDATE conversations SET active_task_id=?,active_task_condition_version=? WHERE id=?",
     )
@@ -489,6 +478,8 @@ pub async fn bind_active_task_in_tx(
     .bind(&locked.id)
     .execute(tx.connection())
     .await?;
+    *locked.active_task.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((task.to_owned(), version));
     Ok(())
 }
 
@@ -498,13 +489,12 @@ pub async fn clear_active_task_in_tx(
     task: &str,
 ) -> Result<()> {
     current(tx, locked)?;
-    sqlx::query(
-        "UPDATE conversations SET active_task_id=NULL,active_task_condition_version=NULL WHERE id=? AND active_task_id=?",
-    )
-    .bind(&locked.id)
-    .bind(task)
-    .execute(tx.connection())
-    .await?;
+    sqlx::query("UPDATE conversations SET active_task_id=NULL,active_task_condition_version=NULL WHERE id=? AND active_task_id=?")
+        .bind(&locked.id).bind(task).execute(tx.connection()).await?;
+    let mut guard = locked.active_task.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_some_and(|(id, _)| id == task) {
+        *guard = None;
+    }
     Ok(())
 }
 /// 聊天执行已核对本条真实输入；其他尚未归属的输入仍阻止确认。

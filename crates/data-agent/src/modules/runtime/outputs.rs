@@ -140,6 +140,9 @@ pub async fn append_output_in_tx(
     seq: u64,
     body: &str,
 ) -> Result<()> {
+    if store::insert_chunk_next(tx, run, seq, body).await? {
+        return Ok(());
+    }
     let last = store::last_chunk_sequence(tx, run).await?;
     if seq <= last {
         let previous = store::chunk_text(tx, run, seq)

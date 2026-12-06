@@ -367,12 +367,27 @@ pub async fn selection_in_tx(
     fallback: Option<&ModelProfile>,
     selection: Option<&ModelSelection>,
 ) -> Result<(Option<ModelProfile>, Option<ModelSelection>)> {
-    let row = sqlx::query(
+    try_selection_in_tx(tx, space, fallback, selection)
+        .await?
+        .ok_or(Error::new("not_available"))
+}
+
+// 复用消息写入主事务查询空间模型配置；仅首次未初始化空间返回 None 触发外部初始化，省去常规消息的独立初始化事务。
+pub async fn try_selection_in_tx(
+    tx: &mut AppTx<'_>,
+    space: &str,
+    fallback: Option<&ModelProfile>,
+    selection: Option<&ModelSelection>,
+) -> Result<Option<(Option<ModelProfile>, Option<ModelSelection>)>> {
+    let Some(row) = sqlx::query(
         "SELECT default_model_id,managed FROM model_space_settings WHERE space_id=? FOR SHARE",
     )
     .bind(space)
-    .fetch_one(tx.connection())
-    .await?;
+    .fetch_optional(tx.connection())
+    .await?
+    else {
+        return Ok(None);
+    };
     let configured = row.get::<bool, _>("managed");
     let chosen = selection
         .map(|s| s.model_id.clone())
@@ -381,7 +396,7 @@ pub async fn selection_in_tx(
         if configured {
             return Err(Error::new("model_unavailable"));
         }
-        return Ok((fallback.cloned(), None));
+        return Ok(Some((fallback.cloned(), None)));
     };
     let (model, version, service, service_version) = active_definition(tx, space, &id).await?;
     let thinking = selection
@@ -432,10 +447,10 @@ pub async fn selection_in_tx(
     if let Some(mode) = model.get("anthropic_thinking_mode") {
         profile["configured_model"]["anthropic_thinking_mode"] = mode.clone();
     }
-    Ok((
+    Ok(Some((
         Some(contracts::decode("ModelProfile", profile)?),
         Some(selection),
-    ))
+    )))
 }
 
 pub fn base_profile(space: &str) -> Value {

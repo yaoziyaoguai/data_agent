@@ -22,7 +22,8 @@ pub(crate) fn push_delivery_input(
 
 pub(crate) const DELIVERY_LOCK_COLUMNS: &str = "m.*,c.space_id,c.deleted,c.lease_owner,c.lease_epoch,
     COALESCE(c.lease_until>UTC_TIMESTAMP(3),0) AS lease_valid,c.model_selection,c.model_selection_version,
-    c.active_task_id,c.active_task_condition_version";
+    c.active_task_id,c.active_task_condition_version,c.event_seq,c.title,
+    DATE_FORMAT(UTC_TIMESTAMP(3),'%Y-%m-%dT%H:%i:%s.%fZ') AS now_utc";
 
 pub(crate) const LEGACY_CHECKPOINT_CONTEXT_SQL: &str = "SELECT c.id AS conversation_id,c.owner_id,c.space_id,
     COALESCE(m.request_id,m.id) AS request_id,c.lease_owner,c.lease_epoch,

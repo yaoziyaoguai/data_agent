@@ -125,13 +125,23 @@ pub async fn list_history_page_in_tx(
         .collect())
 }
 pub async fn read_in_tx(tx: &mut AppTx<'_>, ctx: &AccessContext, qid: &str) -> Result<Value> {
+    read_with_confirmation_in_tx(tx, ctx, qid)
+        .await
+        .map(|(v, _)| v)
+}
+// 单次 SELECT * 同时返回视图与 confirmation_message_id，消除热路径额外的确认消息往返。
+pub async fn read_with_confirmation_in_tx(
+    tx: &mut AppTx<'_>,
+    ctx: &AccessContext,
+    qid: &str,
+) -> Result<(Value, Option<String>)> {
     let r = sqlx::query("SELECT * FROM query_requests WHERE id=? AND owner_id=?")
         .bind(qid)
         .bind(&ctx.user_id)
         .fetch_optional(tx.connection())
         .await?
         .ok_or(Error::new("not_available"))?;
-    Ok(view(&r))
+    Ok((view(&r), r.get("confirmation_message_id")))
 }
 // 快照/历史核验的批量读取：与单条read_in_tx同一属主过滤，把N+1循环合并为一条IN查询。
 pub async fn read_map_in_tx(
@@ -139,6 +149,17 @@ pub async fn read_map_in_tx(
     ctx: &AccessContext,
     ids: &[String],
 ) -> Result<std::collections::HashMap<String, Value>> {
+    Ok(read_map_with_confirmation_in_tx(tx, ctx, ids)
+        .await?
+        .into_iter()
+        .map(|(id, (v, _))| (id, v))
+        .collect())
+}
+pub async fn read_map_with_confirmation_in_tx(
+    tx: &mut AppTx<'_>,
+    ctx: &AccessContext,
+    ids: &[String],
+) -> Result<std::collections::HashMap<String, (Value, Option<String>)>> {
     let mut queries = std::collections::HashMap::new();
     for chunk in ids.chunks(500) {
         let mut query =
@@ -151,8 +172,9 @@ pub async fn read_map_in_tx(
         query.push(")");
         for row in query.build().fetch_all(tx.connection()).await? {
             let id = row.get::<String, _>("id");
+            let confirmation_message_id = row.get::<Option<String>, _>("confirmation_message_id");
             let value = view(&row);
-            queries.insert(id, value);
+            queries.insert(id, (value, confirmation_message_id));
         }
     }
     Ok(queries)

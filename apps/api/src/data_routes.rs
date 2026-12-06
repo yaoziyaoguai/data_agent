@@ -1,9 +1,11 @@
 use crate::routes::ResponseResult;
 use crate::{
     State,
-    request::{ContractBody, ContractQuery, RawContractBody, request_contracts},
+    request::{ContractBody, ContractQuery, RawContractBody, ValidatedRawBody, request_contracts},
     routes::{
-        catalog_user, failure, internal_run_context, respond, semantic_user, user, wire_response,
+        catalog_user, failure, internal_run_context, respond, semantic_user,
+        strip_null_optional_data_tool_outcome, strip_null_optional_query_results,
+        strip_null_optional_report_view, user, validated_json_response, wire_response,
     },
 };
 use axum::{
@@ -49,12 +51,11 @@ pub async fn analysis_report(
     Path((cid, task)): Path<(String, String)>,
 ) -> ResponseResult {
     let ctx = semantic_user(&state, &headers).await.map_err(failure)?;
-    respond!(
-        AnalysisReportView,
-        use_cases::analysis_reports::read(&state.pool, &ctx, &cid, &task)
-            .await
-            .map_err(failure)?,
-    )
+    let mut value = use_cases::analysis_reports::read(&state.pool, &ctx, &cid, &task)
+        .await
+        .map_err(failure)?;
+    strip_null_optional_report_view(&mut value);
+    validated_json_response("AnalysisReportView", value)
 }
 pub async fn save_analysis_report(
     AxumState(state): AxumState<State>,
@@ -307,8 +308,8 @@ pub async fn rebuild_index(
 }
 pub async fn assets(AxumState(state): AxumState<State>, headers: HeaderMap) -> ResponseResult {
     let ctx = semantic_user(&state, &headers).await.map_err(failure)?;
-    respond!(
-        AssetList,
+    validated_json_response(
+        "AssetList",
         use_cases::personal_assets::list(&state.pool, &ctx)
             .await
             .map_err(failure)?,
@@ -320,8 +321,8 @@ pub async fn asset(
     Path(id): Path<String>,
 ) -> ResponseResult {
     let context = semantic_user(&state, &headers).await.map_err(failure)?;
-    respond!(
-        Asset,
+    validated_json_response(
+        "Asset",
         use_cases::personal_assets::read(&state.pool, &context, &id)
             .await
             .map_err(failure)?,
@@ -333,8 +334,8 @@ pub async fn save_asset(
     RawContractBody { value: input, raw }: RawContractBody<AssetSave>,
 ) -> ResponseResult {
     let ctx = semantic_user(&state, &headers).await.map_err(failure)?;
-    respond!(
-        Asset,
+    validated_json_response(
+        "Asset",
         use_cases::personal_assets::save(&state.pool, &ctx, input, raw)
             .await
             .map_err(failure)?,
@@ -353,8 +354,8 @@ pub async fn asset_action(
         "delete" => AssetState::Deleted,
         _ => return Err(failure(Error::new("invalid_input"))),
     };
-    respond!(
-        Asset,
+    validated_json_response(
+        "Asset",
         use_cases::personal_assets::state(&state.pool, &ctx, &asset, input, target)
             .await
             .map_err(failure)?,
@@ -367,8 +368,8 @@ pub async fn select_skill(
     ContractBody { value: input, .. }: ContractBody<SkillSelection>,
 ) -> ResponseResult {
     let ctx = semantic_user(&state, &headers).await.map_err(failure)?;
-    respond!(
-        Asset,
+    validated_json_response(
+        "Asset",
         use_cases::personal_assets::select(&state.pool, &ctx, &cid, input)
             .await
             .map_err(failure)?,
@@ -394,10 +395,10 @@ pub async fn queries(
     Path(cid): Path<String>,
 ) -> ResponseResult {
     let ctx = semantic_user(&state, &headers).await.map_err(failure)?;
-    use_cases::query_workflow::list(&state.pool, &ctx, &cid)
+    let value = use_cases::query_workflow::list_value(&state.pool, &ctx, &cid)
         .await
-        .map_err(failure)
-        .map(|list| Json(list).into_response())
+        .map_err(failure)?;
+    validated_json_response("QueryList", value)
 }
 pub async fn query_history(
     AxumState(state): AxumState<State>,
@@ -465,83 +466,94 @@ pub async fn results(
     Query(query): Query<HashMap<String, String>>,
 ) -> ResponseResult {
     let ctx = semantic_user(&state, &headers).await.map_err(failure)?;
-    Ok(Json(
-        use_cases::query_workflow::results(
-            &state.pool,
-            &ctx,
-            &qid,
-            query.get("cursor").map(String::as_str),
-        )
-        .await
-        .map_err(failure)?,
+    let mut value = use_cases::query_workflow::results_value(
+        &state.pool,
+        &ctx,
+        &qid,
+        query.get("cursor").map(String::as_str),
     )
-    .into_response())
+    .await
+    .map_err(failure)?;
+    strip_null_optional_query_results(&mut value);
+    validated_json_response("QueryResults", value)
 }
 
 pub async fn register(
     AxumState(state): AxumState<State>,
     headers: HeaderMap,
-    RawContractBody { value: input, raw }: RawContractBody<DataToolInvocation>,
+    ValidatedRawBody { header: input, raw }: ValidatedRawBody<
+        use_cases::data_tools::DataToolHeader,
+    >,
 ) -> ResponseResult {
     let run = internal_run_context(&state, &headers, &input.run_id)
         .await
         .map_err(failure)?;
-    respond!(
-        OperationReceipt,
-        use_cases::data_tools::register_validated_with_cid(
-            &state.pool,
-            &run.context,
-            &run.conversation_id,
-            &input,
-            raw,
-        )
-        .await
-        .map_err(failure)?,
+    let value = use_cases::data_tools::register_raw_with_cid(
+        &state.pool,
+        &run.context,
+        &run.conversation_id,
+        &input,
+        raw,
     )
+    .await
+    .map_err(failure)?;
+    validated_json_response("OperationReceipt", value)
 }
 pub async fn tool(
     AxumState(state): AxumState<State>,
     headers: HeaderMap,
-    RawContractBody { value: input, raw }: RawContractBody<DataToolInvocation>,
+    ValidatedRawBody { header: input, raw }: ValidatedRawBody<
+        use_cases::data_tools::DataToolHeader,
+    >,
 ) -> ResponseResult {
     let run = internal_run_context(&state, &headers, &input.run_id)
         .await
         .map_err(failure)?;
-    let ctx = use_cases::knowledge::catalog_context(&run.context)
-        .await
-        .map_err(failure)?;
-    wire_response::<DataToolOutcome>(
-        use_cases::data_tools::invoke_validated_with_run(
-            &state.pool,
-            &ctx,
-            &run.conversation_id,
-            &run.message_id,
-            &input,
-            raw,
-        )
-        .await
-        .map_err(failure)?,
+    // 纯会话/任务/取消查询工具不访问表目录，省略无意义的平台 /catalog-access 往返。
+    let ctx = if matches!(
+        input.tool_name,
+        ToolName::ReadConversation | ToolName::ReadAnalysisTask | ToolName::CancelQuery
+    ) {
+        run.context
+    } else {
+        use_cases::knowledge::catalog_context(&run.context)
+            .await
+            .map_err(failure)?
+    };
+    let mut value = use_cases::data_tools::invoke_raw_with_run(
+        &state.pool,
+        &ctx,
+        &run.conversation_id,
+        &run.message_id,
+        &input,
+        raw,
     )
+    .await
+    .map_err(failure)?;
+    strip_null_optional_data_tool_outcome(&mut value);
+    validated_json_response("DataToolOutcome", value)
 }
 pub async fn tool_rejection(
     AxumState(state): AxumState<State>,
     headers: HeaderMap,
-    RawContractBody { value: input, raw }: RawContractBody<DataToolInvocation>,
+    ValidatedRawBody { header: input, raw }: ValidatedRawBody<
+        use_cases::data_tools::DataToolHeader,
+    >,
 ) -> ResponseResult {
     let run = internal_run_context(&state, &headers, &input.run_id)
         .await
         .map_err(failure)?;
-    wire_response::<DataToolOutcome>(
-        use_cases::data_tools::recorded_rejection_validated_with_cid(
-            &state.pool,
-            &run.context,
-            &run.conversation_id,
-            &input,
-            raw,
-        )
-        .await
-        .map_err(failure)?,
+    let mut value = use_cases::data_tools::recorded_rejection_raw_with_cid(
+        &state.pool,
+        &run.context,
+        &run.conversation_id,
+        &input,
+        raw,
     )
+    .await
+    .map_err(failure)?;
+    strip_null_optional_data_tool_outcome(&mut value);
+    validated_json_response("DataToolOutcome", value)
 }
 pub async fn proposals(AxumState(state): AxumState<State>, headers: HeaderMap) -> ResponseResult {
     let ctx = semantic_user(&state, &headers).await.map_err(failure)?;
@@ -637,8 +649,8 @@ pub async fn publish_skill(
     ContractBody { value: input, .. }: ContractBody<PublishSkill>,
 ) -> ResponseResult {
     let ctx = semantic_user(&state, &headers).await.map_err(failure)?;
-    respond!(
-        Asset,
+    validated_json_response(
+        "Asset",
         use_cases::personal_assets::publish(&state.pool, &ctx, &asset, input)
             .await
             .map_err(failure)?,

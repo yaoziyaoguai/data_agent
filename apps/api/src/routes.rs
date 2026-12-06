@@ -1,6 +1,6 @@
 use crate::{
     State,
-    request::{ContractBody, ContractQuery, RawContractBody, request_contracts},
+    request::{ContractBody, ContractQuery, RawContractBody, ValidatedRawBody, request_contracts},
 };
 use axum::{
     Json,
@@ -84,6 +84,68 @@ pub(crate) fn wire_response<T: serde::de::DeserializeOwned + serde::Serialize>(
     Ok(Json(body).into_response())
 }
 
+/// 经 JSON Schema 运行时校验后直接序列化 BTreeMap Value，避免大响应体经生成结构体二次编解码。
+pub(crate) fn validated_json_response(schema: &str, value: Value) -> ResponseResult {
+    data_agent::contracts::validate(schema, &value).map_err(failure)?;
+    Ok(Json(value).into_response())
+}
+
+pub(crate) fn strip_null_optional_data_tool_outcome(value: &mut Value) {
+    if let Some(obj) = value.as_object_mut()
+        && obj.get("context_reset").is_some_and(Value::is_null)
+    {
+        obj.remove("context_reset");
+    }
+}
+
+pub(crate) fn strip_null_optional_query_results(value: &mut Value) {
+    if let Some(columns) = value
+        .get_mut("statistics")
+        .and_then(|stats| stats.get_mut("columns"))
+        .and_then(Value::as_array_mut)
+    {
+        for col in columns {
+            if let Some(obj) = col.as_object_mut() {
+                if obj.get("min").is_some_and(Value::is_null) {
+                    obj.remove("min");
+                }
+                if obj.get("max").is_some_and(Value::is_null) {
+                    obj.remove("max");
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn strip_null_optional_report_view(value: &mut Value) {
+    if let Some(charts) = value.get_mut("chart_results").and_then(Value::as_array_mut) {
+        for chart in charts {
+            strip_null_optional_query_results(chart);
+        }
+    }
+    if let Some(evidence) = value
+        .get_mut("report")
+        .and_then(|report| report.get_mut("evidence"))
+        .and_then(Value::as_array_mut)
+    {
+        for item in evidence {
+            if let Some(conditions) = item.get_mut("conditions").and_then(Value::as_object_mut) {
+                match conditions.get_mut("semantic_resolution") {
+                    Some(Value::Null) => {
+                        conditions.remove("semantic_resolution");
+                    }
+                    Some(Value::Object(res))
+                        if res.get("adoption_message_id").is_some_and(Value::is_null) =>
+                    {
+                        res.remove("adoption_message_id");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 macro_rules! respond {
     ($schema:ident, $body:expr $(,)?) => {
         $crate::routes::success::<data_agent::contracts::generated::$schema>(
@@ -126,6 +188,34 @@ pub(crate) async fn user(state: &State, headers: &HeaderMap) -> Result<AccessCon
         table_access: None,
     })
 }
+// run_id -> (conversation_id, message_id, owner_id, space_id, request_id) 为创建期不可变外键绑定，
+// 不含任何可撤权权限、deleted、租约或 TTL 状态；后续业务事务仍实时核验会话/运行/目录权限。
+fn cached_run_context(token: &str, run: &str) -> Option<use_cases::deliver_run::RunContext> {
+    run_context_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(token.to_owned(), run.to_owned()))
+        .cloned()
+}
+
+fn cache_run_context(token: &str, run: &str, ctx: &use_cases::deliver_run::RunContext) {
+    let mut guard = run_context_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 512 {
+        guard.clear();
+    }
+    guard.insert((token.to_owned(), run.to_owned()), ctx.clone());
+}
+
+fn run_context_cache()
+-> &'static std::sync::Mutex<HashMap<(String, String), use_cases::deliver_run::RunContext>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<(String, String), use_cases::deliver_run::RunContext>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
 pub(crate) async fn internal_run_context(
     state: &State,
     headers: &HeaderMap,
@@ -134,7 +224,12 @@ pub(crate) async fn internal_run_context(
     if bearer(headers) != Some(state.internal_token.as_str()) {
         return Err(Error::new("unauthenticated"));
     }
-    use_cases::deliver_run::run_context(&state.pool, run).await
+    if let Some(cached) = cached_run_context(&state.internal_token, run) {
+        return Ok(cached);
+    }
+    let loaded = use_cases::deliver_run::run_context(&state.pool, run).await?;
+    cache_run_context(&state.internal_token, run, &loaded);
+    Ok(loaded)
 }
 
 pub(crate) async fn internal_for_run(
@@ -208,7 +303,7 @@ pub async fn create(
     use_cases::receive_message::create_conversation(&state.pool, &context, input)
         .await
         .map_err(failure)
-        .and_then(|value| respond!(ConversationReceipt, value))
+        .and_then(|value| validated_json_response("ConversationReceipt", value))
 }
 pub async fn message(
     AxumState(state): AxumState<State>,
@@ -226,7 +321,7 @@ pub async fn message(
     )
     .await
     .map_err(failure)
-    .and_then(|value| respond!(MessageReceipt, value))
+    .and_then(|value| validated_json_response("MessageReceipt", value))
 }
 pub async fn history(
     AxumState(state): AxumState<State>,
@@ -268,7 +363,7 @@ pub async fn snapshot(
         use_cases::read_conversation::read_page(&state.pool, &context, &cid, before, after, None)
             .await
             .map_err(failure)?;
-    respond!(Snapshot, value)
+    validated_json_response("Snapshot", value)
 }
 pub async fn refresh_snapshot(
     AxumState(state): AxumState<State>,
@@ -299,7 +394,7 @@ pub async fn refresh_snapshot(
     )
     .await
     .map_err(failure)
-    .and_then(|value| respond!(SnapshotRefresh, value))
+    .and_then(|value| validated_json_response("SnapshotRefresh", value))
 }
 
 pub async fn run_steps(
@@ -366,12 +461,14 @@ pub async fn output(
     )
     .await
     .map_err(failure)
-    .and_then(|value| respond!(OutputReceipt, value))
+    .and_then(|value| validated_json_response("OutputReceipt", value))
 }
 pub async fn finish(
     AxumState(state): AxumState<State>,
     headers: HeaderMap,
-    ContractBody { value: input, .. }: ContractBody<FinishRun>,
+    ValidatedRawBody { header: input, raw }: ValidatedRawBody<
+        use_cases::finish_run::FinishRunHeader,
+    >,
 ) -> ResponseResult {
     let run = internal_run_context(&state, &headers, &input.run_id)
         .await
@@ -379,10 +476,16 @@ pub async fn finish(
     let context = use_cases::knowledge::catalog_context(&run.context)
         .await
         .map_err(failure)?;
-    use_cases::finish_run::finish_run_with_cid(&state.pool, &context, &run.conversation_id, input)
-        .await
-        .map_err(failure)
-        .and_then(|value| respond!(FinishReceipt, value))
+    use_cases::finish_run::finish_run_raw_with_cid(
+        &state.pool,
+        &context,
+        &run.conversation_id,
+        input,
+        raw,
+    )
+    .await
+    .map_err(failure)
+    .and_then(|value| validated_json_response("FinishReceipt", value))
 }
 pub async fn refresh_context(
     AxumState(state): AxumState<State>,
@@ -428,12 +531,13 @@ async fn model(
     input: ModelAttempt,
     settle: bool,
 ) -> ResponseResult {
-    let context = internal_for_run(&state, &headers, &input.run_id)
+    let run = internal_run_context(&state, &headers, &input.run_id)
         .await
         .map_err(failure)?;
-    use_cases::model_calls::mock_attempt(
+    use_cases::model_calls::mock_attempt_with_cid(
         &state.pool,
-        &context,
+        &run.context,
+        &run.conversation_id,
         &input.run_id,
         &input.lease_epoch,
         &input.call_attempt_id,
@@ -441,7 +545,7 @@ async fn model(
     )
     .await
     .map_err(failure)
-    .and_then(|value| respond!(ModelReceipt, value))
+    .and_then(|value| validated_json_response("ModelReceipt", value))
 }
 pub async fn issue(
     AxumState(state): AxumState<State>,
@@ -460,8 +564,8 @@ pub async fn settle(
 
 pub async fn identity(AxumState(state): AxumState<State>, headers: HeaderMap) -> ResponseResult {
     let context = user(&state, &headers).await.map_err(failure)?;
-    respond!(
-        Identity,
+    validated_json_response(
+        "Identity",
         json!({"user_id":context.user_id,"space_id":context.space_id,"space_name":access::space_name(),"model_label":model_label(&state)}),
     )
 }
@@ -508,39 +612,44 @@ pub async fn reserve_model(
     headers: HeaderMap,
     ContractBody { value: input, .. }: ContractBody<ReserveModelCall>,
 ) -> ResponseResult {
-    let context = internal_for_run(&state, &headers, &input.run_id)
+    let run = internal_run_context(&state, &headers, &input.run_id)
         .await
         .map_err(failure)?;
-    use_cases::model_calls::reserve(&state.pool, &context, input)
+    use_cases::model_calls::reserve_with_cid(&state.pool, &run.context, &run.conversation_id, input)
         .await
         .map_err(failure)
-        .and_then(|value| respond!(ModelCallReceipt, value))
+        .and_then(|value| validated_json_response("ModelCallReceipt", value))
 }
 pub async fn send_model(
     AxumState(state): AxumState<State>,
     headers: HeaderMap,
     ContractBody { value: input, .. }: ContractBody<SendModelCall>,
 ) -> ResponseResult {
-    let context = internal_for_run(&state, &headers, &input.run_id)
+    let run = internal_run_context(&state, &headers, &input.run_id)
         .await
         .map_err(failure)?;
-    use_cases::model_calls::send(&state.pool, &context, input)
+    use_cases::model_calls::send_with_cid(&state.pool, &run.context, &run.conversation_id, input)
         .await
         .map_err(failure)
-        .and_then(|value| respond!(ModelCallReceipt, value))
+        .and_then(|value| validated_json_response("ModelCallReceipt", value))
 }
 pub async fn finalize_model(
     AxumState(state): AxumState<State>,
     headers: HeaderMap,
     ContractBody { value: input, .. }: ContractBody<FinalizeModelCall>,
 ) -> ResponseResult {
-    let context = internal_for_run(&state, &headers, &input.run_id)
+    let run = internal_run_context(&state, &headers, &input.run_id)
         .await
         .map_err(failure)?;
-    use_cases::model_calls::finalize(&state.pool, &context, input)
-        .await
-        .map_err(failure)
-        .and_then(|value| respond!(ModelCallReceipt, value))
+    use_cases::model_calls::finalize_with_cid(
+        &state.pool,
+        &run.context,
+        &run.conversation_id,
+        input,
+    )
+    .await
+    .map_err(failure)
+    .and_then(|value| validated_json_response("ModelCallReceipt", value))
 }
 
 fn shared_bridge_client() -> Option<&'static reqwest::Client> {
@@ -592,7 +701,7 @@ pub async fn cancel_run(
             eprintln!("cancel_notification_unconfirmed run={}", input.run_id);
         }
     }
-    respond!(CancelReceipt, receipt)
+    validated_json_response("CancelReceipt", receipt)
 }
 
 #[cfg(test)]

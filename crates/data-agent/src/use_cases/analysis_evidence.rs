@@ -8,6 +8,13 @@ use serde_json::{Value, json};
 use sqlx::MySqlPool;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+pub(super) struct PreparedEvidenceSources {
+    references: BTreeMap<String, Value>,
+    knowledge_refs: Vec<Value>,
+    loaded: HashMap<String, Value>,
+    snapshots: HashMap<String, Value>,
+}
+
 /// 结果读取在事务外；保存前再次核对本地归属、条件与引用，避免网络占用业务锁。
 pub async fn validate_sources(
     pool: &MySqlPool,
@@ -30,6 +37,20 @@ pub(super) async fn validate_sources_and_results(
     input: &Value,
     checked_text: &mut super::context_authority::CheckedTextResults,
 ) -> Result<(Value, BTreeMap<String, Value>)> {
+    let mut tx = AppTx::begin(pool).await?;
+    conversations::assert_readable_in_tx(&mut tx, ctx, cid).await?;
+    let prepared = prepare_sources_in_tx(&mut tx, ctx, cid, message_id, input).await?;
+    tx.commit().await?;
+    finish_validate_sources(pool, ctx, input, prepared, checked_text).await
+}
+
+pub(super) async fn prepare_sources_in_tx(
+    tx: &mut AppTx<'_>,
+    ctx: &AccessContext,
+    cid: &str,
+    message_id: &str,
+    input: &Value,
+) -> Result<PreparedEvidenceSources> {
     contracts::validate("SaveAnalysisEvidenceInput", input)?;
     if serde_json::to_vec(input)
         .map_err(|_| Error::new("invalid_input"))?
@@ -39,10 +60,8 @@ pub(super) async fn validate_sources_and_results(
         return Err(Error::new("request_too_large"));
     }
     let mut references = BTreeMap::<String, Value>::new();
-    let mut tx = AppTx::begin(pool).await?;
-    conversations::assert_readable_in_tx(&mut tx, ctx, cid).await?;
     let conditions = analysis::read_evidence_conditions_in_tx(
-        &mut tx,
+        tx,
         ctx,
         cid,
         input["task_id"]
@@ -55,8 +74,7 @@ pub(super) async fn validate_sources_and_results(
         )?,
     )
     .await?;
-    super::knowledge::check_adoptable_refs_in_tx(&mut tx, ctx, &conditions["knowledge_refs"])
-        .await?;
+    super::knowledge::check_adoptable_refs_in_tx(tx, ctx, &conditions["knowledge_refs"]).await?;
     let mut knowledge_refs = conditions["knowledge_refs"]
         .as_array()
         .ok_or(crate::types::Error::new("invalid_input"))?
@@ -100,15 +118,18 @@ pub(super) async fn validate_sources_and_results(
         }
     }
     let qids: Vec<String> = references.keys().cloned().collect();
-    let loaded = queries::read_map_in_tx(&mut tx, ctx, &qids).await?;
+    let loaded_with_confirm = queries::read_map_with_confirmation_in_tx(tx, ctx, &qids).await?;
+    let mut loaded = HashMap::with_capacity(loaded_with_confirm.len());
     let mut all_query_refs = Vec::new();
     let mut seen_refs = HashSet::new();
     let mut snapshot_by_fp: HashMap<String, Value> = HashMap::new();
     let mut snapshots: HashMap<String, Value> = HashMap::new();
     for (qid, reference) in &references {
-        let query = loaded.get(qid).ok_or(Error::new("not_available"))?;
+        let (query, confirmation_message_id) = loaded_with_confirm
+            .get(qid)
+            .ok_or(Error::new("not_available"))?;
         assert_query(query, cid, input, reference)?;
-        if queries::is_confirmation_message_in_tx(&mut tx, ctx, qid, message_id).await? {
+        if confirmation_message_id.as_deref() == Some(message_id) {
             return Err(Error::new("invalid_evidence"));
         }
         let refs = &query["knowledge_refs"];
@@ -122,19 +143,40 @@ pub(super) async fn validate_sources_and_results(
             let snapshot = if let Some(cached) = snapshot_by_fp.get(&fp) {
                 cached.clone()
             } else {
-                let s = knowledge::semantic_snapshot_in_tx(&mut tx, ctx, refs).await?;
+                let s = knowledge::semantic_snapshot_in_tx(tx, ctx, refs).await?;
                 snapshot_by_fp.insert(fp, s.clone());
                 s
             };
             snapshots.insert(qid.clone(), snapshot);
         }
+        loaded.insert(qid.clone(), query.clone());
     }
     if !all_query_refs.is_empty() {
-        super::knowledge::check_refs_in_tx(&mut tx, ctx, &Value::Array(all_query_refs)).await?;
+        super::knowledge::check_refs_in_tx(tx, ctx, &Value::Array(all_query_refs)).await?;
     }
-    tx.commit().await?;
+    Ok(PreparedEvidenceSources {
+        references,
+        knowledge_refs,
+        loaded,
+        snapshots,
+    })
+}
 
-    // 保存范围与查询实际任务一致；单请求内去重并发查证平台权限与已保存结果。
+pub(super) async fn finish_validate_sources(
+    pool: &MySqlPool,
+    ctx: &AccessContext,
+    input: &Value,
+    prepared: PreparedEvidenceSources,
+    checked_text: &mut super::context_authority::CheckedTextResults,
+) -> Result<(Value, BTreeMap<String, Value>)> {
+    let PreparedEvidenceSources {
+        references,
+        knowledge_refs,
+        loaded,
+        snapshots,
+    } = prepared;
+
+    // 保存范围与查询实际任务一致；并发重叠平台权限与已保存结果读取，最终仍以权限回执为先决裁决。
     let pairs: Vec<(String, String)> = references
         .iter()
         .map(|(qid, reference)| {
@@ -147,7 +189,54 @@ pub(super) async fn validate_sources_and_results(
             ))
         })
         .collect::<Result<Vec<_>>>()?;
-    let verdicts = super::context_authority::check_platform_authorities(&ctx.user_id, &pairs).await;
+    let fetch_all = async {
+        let mut fetched_map = BTreeMap::new();
+        if pairs.len() == 1 {
+            let qid = &pairs[0].0;
+            let result = super::query_workflow::fetch_saved_results_for_query(
+                pool,
+                ctx,
+                &loaded[qid],
+                snapshots.get(qid),
+                true,
+            )
+            .await;
+            fetched_map.insert(qid.clone(), result);
+        } else if pairs.len() > 1 {
+            let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+            let mut set = tokio::task::JoinSet::new();
+            for (qid, _) in &pairs {
+                let qid = qid.clone();
+                let query = loaded[&qid].clone();
+                let snapshot = snapshots.get(&qid).cloned();
+                let pool = pool.clone();
+                let ctx = ctx.clone();
+                let semaphore = semaphore.clone();
+                set.spawn(async move {
+                    let _permit = semaphore.acquire_owned().await;
+                    let fetched = super::query_workflow::fetch_saved_results_for_query(
+                        &pool,
+                        &ctx,
+                        &query,
+                        snapshot.as_ref(),
+                        true,
+                    )
+                    .await;
+                    (qid, fetched)
+                });
+            }
+            while let Some(joined) = set.join_next().await {
+                if let Ok((qid, fetched)) = joined {
+                    fetched_map.insert(qid, fetched);
+                }
+            }
+        }
+        fetched_map
+    };
+    let (verdicts, mut fetched_results) = tokio::join!(
+        super::context_authority::check_platform_authorities(&ctx.user_id, &pairs),
+        fetch_all
+    );
     for (qid, result_ref) in &pairs {
         match verdicts.get(&(qid.clone(), result_ref.clone())) {
             Some(Ok(())) => checked_text.record_result(qid, result_ref),
@@ -156,44 +245,11 @@ pub(super) async fn validate_sources_and_results(
         }
     }
     let mut results = BTreeMap::new();
-    if pairs.len() == 1 {
-        let qid = &pairs[0].0;
-        let result = super::query_workflow::fetch_saved_results_for_query(
-            pool,
-            ctx,
-            &loaded[qid],
-            snapshots.get(qid),
-            true,
-        )
-        .await?;
-        results.insert(qid.clone(), result);
-    } else if pairs.len() > 1 {
-        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
-        let mut set = tokio::task::JoinSet::new();
-        for (qid, _) in &pairs {
-            let qid = qid.clone();
-            let query = loaded[&qid].clone();
-            let snapshot = snapshots.get(&qid).cloned();
-            let pool = pool.clone();
-            let ctx = ctx.clone();
-            let semaphore = semaphore.clone();
-            set.spawn(async move {
-                let _permit = semaphore.acquire_owned().await;
-                let fetched = super::query_workflow::fetch_saved_results_for_query(
-                    &pool,
-                    &ctx,
-                    &query,
-                    snapshot.as_ref(),
-                    true,
-                )
-                .await;
-                (qid, fetched)
-            });
-        }
-        while let Some(joined) = set.join_next().await {
-            let (qid, fetched) = joined.map_err(|_| Error::new("unavailable"))?;
-            results.insert(qid, fetched?);
-        }
+    for (qid, _) in &pairs {
+        let fetched = fetched_results
+            .remove(qid)
+            .ok_or(Error::new("unavailable"))??;
+        results.insert(qid.clone(), fetched);
     }
     let mut query_coverage = Vec::with_capacity(references.len());
     for (qid, reference) in &references {
@@ -358,27 +414,19 @@ fn validate_finding(finding: &Value, results: &BTreeMap<String, Value>) -> Resul
     Ok(())
 }
 
-pub struct EvidenceWrite<'a> {
-    pub operation_id: &'a str,
-    pub message_id: &'a str,
-    pub run_id: &'a str,
-}
-
+#[allow(clippy::too_many_arguments)]
 pub async fn save_in_tx(
     tx: &mut AppTx<'_>,
     ctx: &AccessContext,
     conv: &crate::modules::conversations::LockedConversation,
-    write: EvidenceWrite<'_>,
+    run: &mut crate::modules::runtime::LockedRun,
+    operation: &str,
     input: &Value,
     sources: &Value,
     checked_text: &super::context_authority::CheckedTextResults,
-) -> Result<Value> {
+) -> Result<(Value, bool)> {
     let cid = conv.id.as_str();
-    let EvidenceWrite {
-        operation_id: operation,
-        message_id,
-        run_id,
-    } = write;
+    let message_id = run.message_id.clone();
     let tasks = analysis::lock_tasks_in_tx(tx, cid).await?;
     let conditions = analysis::read_evidence_conditions_in_tx(
         tx,
@@ -394,7 +442,6 @@ pub async fn save_in_tx(
         )?,
     )
     .await?;
-    super::knowledge::check_adoptable_refs_in_tx(tx, ctx, &conditions["knowledge_refs"]).await?;
     let deps = sources["result_dependencies"]
         .as_array()
         .ok_or(Error::new("invalid_evidence"))?;
@@ -407,7 +454,7 @@ pub async fn save_in_tx(
                 .ok_or(Error::new("invalid_evidence"))
         })
         .collect::<Result<Vec<_>>>()?;
-    let loaded = queries::read_map_in_tx(tx, ctx, &qids).await?;
+    let loaded = queries::read_map_with_confirmation_in_tx(tx, ctx, &qids).await?;
     let mut merged_authority = super::context_authority::from_sources(sources)?;
     let mut all_query_refs = Vec::new();
     let mut seen_refs = HashSet::new();
@@ -415,9 +462,10 @@ pub async fn save_in_tx(
         let qid = reference["query_id"]
             .as_str()
             .ok_or(Error::new("invalid_evidence"))?;
-        let query = loaded.get(qid).ok_or(Error::new("not_available"))?;
+        let (query, confirmation_message_id) =
+            loaded.get(qid).ok_or(Error::new("not_available"))?;
         assert_query(query, cid, input, reference)?;
-        if queries::is_confirmation_message_in_tx(tx, ctx, qid, message_id).await? {
+        if confirmation_message_id.as_deref() == Some(message_id.as_str()) {
             return Err(Error::new("invalid_evidence"));
         }
         if !checked_text.allows_query(qid) {
@@ -446,20 +494,31 @@ pub async fn save_in_tx(
                 _ => error,
             })?;
     }
-    super::knowledge::check_adoptable_refs_in_tx(tx, ctx, &sources["knowledge_refs"]).await?;
-    super::context_authority::merge_run_in_tx(tx, run_id, &merged_authority).await?;
-    analysis::save_evidence_in_tx(
+    // 合并条件引用与来源引用去重单批核验，消除条件引用被重复遍历两次。
+    let mut adopt_refs = Vec::new();
+    let mut seen_adopt = HashSet::new();
+    for list in [&conditions["knowledge_refs"], &sources["knowledge_refs"]] {
+        for r in list.as_array().ok_or(Error::new("invalid_input"))? {
+            if seen_adopt.insert(fingerprint(r)) {
+                adopt_refs.push(r.clone());
+            }
+        }
+    }
+    super::knowledge::check_adoptable_refs_in_tx(tx, ctx, &Value::Array(adopt_refs)).await?;
+    let dirty = super::context_authority::merge_run_snapshot(run, &merged_authority)?;
+    let receipt = analysis::save_evidence_in_tx(
         tx,
         &tasks,
         ctx,
         operation,
-        message_id,
+        &message_id,
         input,
         analysis::EvidenceSaveSources {
             references: sources,
         },
     )
-    .await
+    .await?;
+    Ok((receipt, dirty))
 }
 
 #[cfg(test)]

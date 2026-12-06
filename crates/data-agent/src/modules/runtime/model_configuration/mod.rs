@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use sqlx::MySqlPool;
 pub use store::{
     assert_active_in_tx, connection_in_tx, default_model, save_model, save_service,
-    selection_in_tx, snapshot,
+    selection_in_tx, snapshot, try_selection_in_tx,
 };
 
 pub async fn initialize(

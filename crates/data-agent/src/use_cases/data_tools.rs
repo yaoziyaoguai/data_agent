@@ -2,7 +2,7 @@ mod conversation_history;
 mod invoke;
 mod preflight;
 mod saved_analyses;
-pub use invoke::{invoke, invoke_validated, invoke_validated_with_run};
+pub use invoke::{invoke, invoke_raw_with_run, invoke_validated, invoke_validated_with_run};
 
 use super::evidence_delivery::{SearchCursorInput, SearchScope, SearchSelection};
 use super::source_limits::SourceGate;
@@ -18,8 +18,9 @@ use sqlx::MySqlPool;
 mod registration;
 use registration::*;
 pub use registration::{
-    recorded_rejection, recorded_rejection_validated, recorded_rejection_validated_with_cid,
-    register, register_validated, register_validated_with_cid,
+    DataToolHeader, recorded_rejection, recorded_rejection_raw_with_cid,
+    recorded_rejection_validated, recorded_rejection_validated_with_cid, register,
+    register_raw_with_cid, register_validated, register_validated_with_cid,
 };
 mod evidence;
 
@@ -28,16 +29,16 @@ async fn execute(
     ctx: &AccessContext,
     cid: &str,
     message_id: &str,
-    input: Value,
+    input: &Value,
 ) -> Result<Value> {
-    let name = text(&input, "tool_name")?;
+    let name = text(input, "tool_name")?;
     let args = &input["arguments"];
     let source_identity_view = name == "search_knowledge" && args["view"] == "source_identity";
     let preflight = preflight::prepare(
         pool,
         ctx,
         (cid, message_id),
-        &input,
+        input,
         name,
         args,
         source_identity_view,
@@ -65,7 +66,7 @@ async fn execute(
     } = *prepared;
     let evidence_read = !source_identity_view
         && matches!(name, "search_knowledge" | "read_knowledge" | "read_source");
-    let (mut tx, conv, run, tool, data) = if evidence_read {
+    let (mut tx, conv, mut run, tool, data, mut authority_dirty) = if evidence_read {
         let (expected_fingerprint, expected_operation_id, source_gate, evidence_task) =
             if let Some(pre) = pre_resolved_read {
                 // read_knowledge / read_source 已在 preflight 首事务解出范围门与任务，直接开只读事务。
@@ -78,9 +79,10 @@ async fn execute(
             } else {
                 let mut tx = AppTx::begin(pool).await?;
                 let conv = conversations::lock_conversation_in_tx(&mut tx, ctx, &cid).await?;
-                let run = runtime::lock_run_in_tx(&mut tx, text(&input, "run_id")?, &cid).await?;
+                let mut run =
+                    runtime::lock_run_in_tx(&mut tx, text(input, "run_id")?, &cid).await?;
                 let tool =
-                    runtime::lock_tool_call_in_tx(&mut tx, &run, text(&input, "sdk_tool_call_id")?)
+                    runtime::lock_tool_call_in_tx(&mut tx, &run, text(input, "sdk_tool_call_id")?)
                         .await?
                         .ok_or(Error::new("version_conflict"))?;
                 if tool.fingerprint != fingerprint(&json!({"name":name,"arguments":args})) {
@@ -90,7 +92,7 @@ async fn execute(
                     &tx,
                     &conv,
                     &run.id,
-                    epoch(text(&input, "lease_epoch")?)?,
+                    epoch(text(input, "lease_epoch")?)?,
                 )?;
                 if run.state != "running" {
                     return Err(Error::new("lease_lost"));
@@ -100,7 +102,7 @@ async fn execute(
                         &mut tx,
                         ctx,
                         &conv,
-                        &run.id,
+                        &mut run,
                         name,
                         &tool,
                         &text_results,
@@ -175,19 +177,14 @@ async fn execute(
         read_tx.commit().await?;
         let mut tx = AppTx::begin(pool).await?;
         let conv = conversations::lock_conversation_in_tx(&mut tx, ctx, &cid).await?;
-        let run = runtime::lock_run_in_tx(&mut tx, text(&input, "run_id")?, &cid).await?;
-        let tool = runtime::lock_tool_call_in_tx(&mut tx, &run, text(&input, "sdk_tool_call_id")?)
+        let mut run = runtime::lock_run_in_tx(&mut tx, text(input, "run_id")?, &cid).await?;
+        let tool = runtime::lock_tool_call_in_tx(&mut tx, &run, text(input, "sdk_tool_call_id")?)
             .await?
             .ok_or(Error::new("version_conflict"))?;
         if tool.fingerprint != expected_fingerprint || tool.operation_id != expected_operation_id {
             return Err(Error::new("idempotency_conflict"));
         }
-        conversations::assert_turn_in_tx(
-            &tx,
-            &conv,
-            &run.id,
-            epoch(text(&input, "lease_epoch")?)?,
-        )?;
+        conversations::assert_turn_in_tx(&tx, &conv, &run.id, epoch(text(input, "lease_epoch")?)?)?;
         if run.state != "running" {
             return Err(Error::new("lease_lost"));
         }
@@ -205,7 +202,7 @@ async fn execute(
                 .await?;
             }
             let receipt =
-                replay_receipt_in_tx(&mut tx, ctx, &conv, &run.id, name, &tool, &text_results)
+                replay_receipt_in_tx(&mut tx, ctx, &conv, &mut run, name, &tool, &text_results)
                     .await?;
             tx.commit().await?;
             return Ok(receipt);
@@ -238,25 +235,20 @@ async fn execute(
         for asset in adopted_assets {
             assets::record_adoption_in_tx(&mut tx, ctx, &run.id, &asset, "read").await?;
         }
-        super::context_authority::merge_run_in_tx(&mut tx, &run.id, &delivery_authority).await?;
-        (tx, conv, run, tool, data)
+        let dirty = super::context_authority::merge_run_snapshot(&mut run, &delivery_authority)?;
+        (tx, conv, run, tool, data, dirty)
     } else {
         let mut tx = AppTx::begin(pool).await?;
         let conv = conversations::lock_conversation_in_tx(&mut tx, ctx, &cid).await?;
-        let run = runtime::lock_run_in_tx(&mut tx, text(&input, "run_id")?, &cid).await?;
+        let mut run = runtime::lock_run_in_tx(&mut tx, text(input, "run_id")?, &cid).await?;
         let mut tool =
-            runtime::lock_tool_call_in_tx(&mut tx, &run, text(&input, "sdk_tool_call_id")?)
+            runtime::lock_tool_call_in_tx(&mut tx, &run, text(input, "sdk_tool_call_id")?)
                 .await?
                 .ok_or(Error::new("version_conflict"))?;
         if tool.fingerprint != fingerprint(&json!({"name":name,"arguments":args})) {
             return Err(Error::new("idempotency_conflict"));
         }
-        conversations::assert_turn_in_tx(
-            &tx,
-            &conv,
-            &run.id,
-            epoch(text(&input, "lease_epoch")?)?,
-        )?;
+        conversations::assert_turn_in_tx(&tx, &conv, &run.id, epoch(text(input, "lease_epoch")?)?)?;
         if run.state != "running" {
             return Err(Error::new("lease_lost"));
         }
@@ -275,7 +267,7 @@ async fn execute(
                 ))
         {
             let receipt =
-                replay_receipt_in_tx(&mut tx, ctx, &conv, &run.id, name, &tool, &text_results)
+                replay_receipt_in_tx(&mut tx, ctx, &conv, &mut run, name, &tool, &text_results)
                     .await?;
             tx.commit().await?;
             return Ok(receipt);
@@ -291,21 +283,24 @@ async fn execute(
         } else {
             None
         };
+        let mut dirty = false;
         let data = match name {
             "search_knowledge" if source_identity_view => {
                 external.as_ref().ok_or(Error::new("unavailable"))?.clone()
             }
             "read" => {
-                super::personal_assets::read_skill_file_in_tx(
+                let (reply, merged) = super::personal_assets::read_skill_file_in_tx(
                     &mut tx,
                     ctx,
                     &conv,
-                    &run.id,
+                    &mut run,
                     text(args, "path")?,
                     source_gate.as_ref(),
                     &text_results,
                 )
-                .await?
+                .await?;
+                dirty |= merged;
+                reply
             }
             "read_analysis_task" => conversation_history::task(&mut tx, &conv, args).await?,
             "read_conversation" => conversation_history::history(&mut tx, &conv, args).await?,
@@ -479,17 +474,19 @@ async fn execute(
                 result
             }
             "get_query" => {
-                saved_analyses::query(
+                let (reply, merged) = saved_analyses::query(
                     &mut tx,
                     ctx,
                     &conv,
-                    &run,
+                    &mut run,
                     args,
                     external.as_ref(),
                     source_gate.as_ref(),
                     &text_results,
                 )
-                .await?
+                .await?;
+                dirty |= merged;
+                reply
             }
             "present_analysis_answer" | "prepare_analysis_answer" => {
                 conversations::assert_routed_in_tx(&mut tx, &conv, &run.message_id).await?;
@@ -523,20 +520,18 @@ async fn execute(
                 conversations::assert_routed_in_tx(&mut tx, &conv, &run.message_id).await?;
                 // 依据绑定来源任务；当前消息可归属报告容器，历史来源身份由依据用例独立核对。
                 let sources = external.as_ref().ok_or(Error::new("invalid_evidence"))?;
-                let receipt = super::analysis_evidence::save_in_tx(
+                let (receipt, merged) = super::analysis_evidence::save_in_tx(
                     &mut tx,
                     ctx,
                     &conv,
-                    super::analysis_evidence::EvidenceWrite {
-                        operation_id: &tool.operation_id,
-                        message_id: &run.message_id,
-                        run_id: &run.id,
-                    },
+                    &mut run,
+                    &tool.operation_id,
                     args,
                     sources,
                     &text_results,
                 )
                 .await?;
+                dirty |= merged;
                 conversations::append_event_in_tx(
                     &mut tx,
                     &conv,
@@ -548,30 +543,34 @@ async fn execute(
                 receipt
             }
             "read_analysis_report" => {
-                saved_analyses::read_report(
+                let (reply, merged) = saved_analyses::read_report(
                     &mut tx,
                     ctx,
                     &conv,
-                    &run,
+                    &mut run,
                     args,
                     external.as_ref(),
                     source_gate.as_ref(),
                     &text_results,
                 )
-                .await?
+                .await?;
+                dirty |= merged;
+                reply
             }
             "save_analysis_report" => {
-                saved_analyses::save_report(
+                let (reply, merged) = saved_analyses::save_report(
                     &mut tx,
                     ctx,
                     &conv,
-                    &run,
+                    &mut run,
                     &tool.operation_id,
                     args,
                     external.as_ref(),
                     &text_results,
                 )
-                .await?
+                .await?;
+                dirty |= merged;
+                reply
             }
             "execute_query" => {
                 let mut query = super::query_workflow::execute_from_message_in_tx(
@@ -584,12 +583,12 @@ async fn execute(
                     &text_results,
                 )
                 .await?;
-                protect_query_result_in_tx(
+                dirty |= protect_query_result_in_tx(
                     &mut tx,
                     ctx,
                     &conv,
                     &cid,
-                    &run.id,
+                    &mut run,
                     &mut query,
                     &text_results,
                 )
@@ -597,11 +596,11 @@ async fn execute(
                 query
             }
             "prepare_skill_draft" => {
-                let reference = super::skill_drafts::prepare_in_tx(
+                let (reference, merged) = super::skill_drafts::prepare_in_tx(
                     &mut tx,
                     ctx,
                     &conv,
-                    &run,
+                    &mut run,
                     &tool,
                     args,
                     super::skill_drafts::CheckedDraftSources {
@@ -610,6 +609,7 @@ async fn execute(
                     },
                 )
                 .await?;
+                dirty |= merged;
                 conversations::append_event_in_tx(
                     &mut tx,
                     &conv,
@@ -715,9 +715,9 @@ async fn execute(
             _ => return Err(Error::new("unsupported")),
         };
         if !source_identity_view {
-            super::context_authority::extend_run_in_tx(&mut tx, &run.id, &data).await?;
+            dirty |= super::context_authority::observe_into_run_snapshot(&mut run, &data)?;
         }
-        (tx, conv, run, tool, data)
+        (tx, conv, run, tool, data, dirty)
     };
     let mut receipt = json!({"operation_id":tool.operation_id,"tool_name":name,"tool_contract_version":tool.tool_contract_version,"data":data});
     if let Some(ids) = receipt["data"]
@@ -733,21 +733,26 @@ async fn execute(
     }
     if matches!(name, "update_analysis_task" | "request_query") {
         let projection = super::source_limits::active_projection_in_tx(&mut tx, &conv).await?;
-        let mut authority = runtime::read_authority_in_tx(&mut tx, &run.id)
-            .await?
-            .ok_or(Error::new("stale_context"))?;
         let baseline = projection.baseline();
+        let authority = run
+            .authority_snapshot
+            .as_ref()
+            .ok_or(Error::new("stale_context"))?;
         if authority["active_task"] != baseline {
-            if super::source_limits::scope_changed_in_tx(&mut tx, &cid, &authority, &projection)
+            if super::source_limits::scope_changed_in_tx(&mut tx, &cid, authority, &projection)
                 .await?
             {
                 // 原基线保留到 Pi 提交新分支，成功回执先落库时仍可恢复。
                 receipt["context_reset"] = baseline;
-            } else {
+            } else if let Some(authority) = run.authority_snapshot.as_mut() {
                 authority["active_task"] = baseline;
-                runtime::save_authority_in_tx(&mut tx, &run.id, &authority).await?;
+                authority_dirty = true;
             }
         }
+    }
+    // 合并本事务所有来源/基线变更后单次落盘，消除多次改写 50KB+ pi_checkpoints。
+    if authority_dirty && let Some(snapshot) = run.authority_snapshot.clone() {
+        runtime::save_run_authority_in_tx(&mut tx, &mut run, snapshot).await?;
     }
     if name == "update_analysis_task" && args["finalize_current_answer"] == true {
         let mut parts = super::task_answers::references_in_tx(&mut tx, &run).await?;

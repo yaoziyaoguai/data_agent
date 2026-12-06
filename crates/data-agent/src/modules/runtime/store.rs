@@ -1,6 +1,10 @@
 #[path = "checkpoints/store.rs"]
 mod checkpoints;
-pub(super) use checkpoints::{bind_legacy_delivery_checkpoint, save_checkpoint};
+pub use checkpoints::delivery_task_refs_in_tx;
+pub(super) use checkpoints::{
+    bind_legacy_delivery_checkpoint, insert_chunk_next, insert_tool_full,
+    read_run_authority_sources, save_checkpoint, save_checkpoint_owned, save_run_authority,
+};
 
 pub(crate) use checkpoints::{
     DELIVERY_HISTORY_SQL, decode_delivery_history, push_legacy_checkpoint_run,
@@ -51,16 +55,6 @@ pub async fn assert_tools_settled_in_tx(tx: &mut AppTx<'_>, run: &LockedRun) -> 
         return Err(Error::new("outcome_unknown"));
     }
     Ok(())
-}
-
-pub async fn delivery_task_refs_in_tx(tx: &mut AppTx<'_>, run: &LockedRun) -> Result<Vec<Value>> {
-    let receipts: Vec<sqlx::types::Json<Value>> = sqlx::query_scalar("SELECT t.receipt FROM tool_calls t JOIN agent_runs r ON r.id=t.origin_run_id WHERE r.recovery_chain_id=? AND t.state='succeeded' AND t.tool_name='update_analysis_task' AND t.receipt IS NOT NULL")
-        .bind(&run.recovery_chain_id).fetch_all(tx.connection()).await?;
-    Ok(receipts
-        .into_iter()
-        .map(|r| r.0["data"].clone())
-        .filter(|v| v["task_id"].is_string() && v["condition_version"].is_string())
-        .collect())
 }
 
 /// 只有本输入明确选用后的原生 Skill 文件精读才能成为衍生来源。
@@ -119,6 +113,7 @@ pub struct LockedRun {
     pub commit_fingerprint: Option<String>,
     pub job_id: String,
     pub job_lease_epoch: u64,
+    pub authority_snapshot: Option<Value>,
     pub(super) transaction_id: String,
 }
 pub struct LockedTool {
@@ -179,6 +174,9 @@ pub(super) async fn lock_run(tx: &mut AppTx<'_>, run_id: &str, cid: &str) -> Res
         commit_fingerprint: row.get("commit_fingerprint"),
         job_id: row.get("job_id"),
         job_lease_epoch: row.get("job_lease_epoch"),
+        authority_snapshot: row
+            .get::<Option<sqlx::types::Json<Value>>, _>("authority_snapshot")
+            .map(|v| v.0),
         transaction_id: tx.id().into(),
     })
 }
@@ -225,6 +223,7 @@ pub(super) async fn start_run(
             commit_fingerprint: None,
             job_id: input.job_id.into(),
             job_lease_epoch: input.job_lease_epoch,
+            authority_snapshot: None,
             transaction_id: tx.id().into(),
         },
         replaces,
