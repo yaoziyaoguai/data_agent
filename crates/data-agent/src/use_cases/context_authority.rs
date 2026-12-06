@@ -7,7 +7,7 @@ use crate::{
 use serde_json::{Value, json};
 use sqlx::MySqlPool;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const ASSETS: [&str; 3] = ["memories", "skills", "source_skills"];
 const RESULTS: [&str; 2] = ["query_results", "source_query_results"];
@@ -343,12 +343,55 @@ pub(super) fn result_query_ids(snapshot: &Value) -> Result<Vec<String>> {
     Ok(ids)
 }
 
+// 单次请求内并发查证去重后的平台结果权限；绝不跨请求缓存。
+pub(super) async fn check_platform_authorities(
+    user_id: &str,
+    pairs: &[(String, String)],
+) -> HashMap<(String, String), Result<()>> {
+    let mut verdicts = HashMap::with_capacity(pairs.len());
+    if pairs.is_empty() {
+        return verdicts;
+    }
+    if pairs.len() == 1 {
+        let (qid, result_ref) = &pairs[0];
+        let verdict =
+            crate::modules::queries::platform::result_authority(qid, user_id, result_ref).await;
+        verdicts.insert((qid.clone(), result_ref.clone()), verdict);
+        return verdicts;
+    }
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+    let mut set = tokio::task::JoinSet::new();
+    for (qid, result_ref) in pairs {
+        let semaphore = semaphore.clone();
+        let qid = qid.clone();
+        let result_ref = result_ref.clone();
+        let user_id = user_id.to_owned();
+        set.spawn(async move {
+            let _permit = semaphore.acquire_owned().await;
+            let verdict =
+                crate::modules::queries::platform::result_authority(&qid, &user_id, &result_ref)
+                    .await;
+            ((qid, result_ref), verdict)
+        });
+    }
+    while let Some(joined) = set.join_next().await {
+        if let Ok((key, verdict)) = joined {
+            verdicts.insert(key, verdict);
+        }
+    }
+    verdicts
+}
+
 #[derive(Default)]
 pub struct CheckedTextResults {
     results: BTreeMap<ResultKey, bool>,
+    // 记录本请求内平台 /result-authority 的原始错误码（None=Ok），用于同请求内
+    // 复用严/历双视图或还原 403/result_expired，请求结束即销毁。
+    platform_errors: BTreeMap<(String, String), Option<&'static str>>,
     denied_queries: BTreeSet<String>,
 }
 
+#[derive(Clone, Copy)]
 enum ResultProofFailure {
     Propagate,
     HideHistoricalOutput,
@@ -362,66 +405,114 @@ impl CheckedTextResults {
         snapshots: &[Value],
         historical: bool,
     ) -> Result<()> {
-        self.check_results(
-            pool,
-            ctx,
-            snapshots,
-            historical,
-            ResultProofFailure::Propagate,
-        )
-        .await
+        let mut keys = BTreeSet::new();
+        for snapshot in snapshots {
+            keys.extend(result_keys(snapshot, historical)?);
+        }
+        self.check_keys(pool, ctx, keys, ResultProofFailure::Propagate)
+            .await
     }
 
-    pub(super) async fn include_output_history(
+    // 复用调用方已在首事务内查完的本地结果权限，只补查去重后的平台 /result-authority。
+    pub(super) async fn finish_with_local(
         &mut self,
-        pool: &MySqlPool,
         ctx: &AccessContext,
-        snapshots: &[Value],
+        local: HashMap<ResultKey, bool>,
+        hide_unknown: bool,
     ) -> Result<()> {
-        self.check_results(
-            pool,
-            ctx,
-            snapshots,
-            true,
-            ResultProofFailure::HideHistoricalOutput,
-        )
-        .await
+        let failure = if hide_unknown {
+            ResultProofFailure::HideHistoricalOutput
+        } else {
+            ResultProofFailure::Propagate
+        };
+        let pending: Vec<ResultKey> = local
+            .keys()
+            .filter(|key| !self.results.contains_key(*key))
+            .cloned()
+            .collect();
+        self.finish_keys(ctx, pending, local, failure).await
     }
 
-    async fn check_results(
+    async fn check_keys(
         &mut self,
         pool: &MySqlPool,
         ctx: &AccessContext,
-        snapshots: &[Value],
-        historical: bool,
+        keys: BTreeSet<ResultKey>,
         failure: ResultProofFailure,
     ) -> Result<()> {
-        for key in snapshots
-            .iter()
-            .map(|snapshot| result_keys(snapshot, historical))
-            .collect::<Result<Vec<_>>>()?
+        let pending: Vec<ResultKey> = keys
             .into_iter()
-            .flatten()
-        {
-            let Entry::Vacant(entry) = self.results.entry(key) else {
-                continue;
-            };
-            let (query, result, history) = entry.key();
-            let proof =
-                query_workflow::check_result_authority(pool, ctx, query, result, *history).await;
-            let allowed = match proof {
-                Ok(_) => true,
-                Err(error)
-                    if super::personal_assets::unavailable_text(&error)
-                        || error.code == "invalid_evidence"
-                        || (matches!(failure, ResultProofFailure::HideHistoricalOutput)
-                            && matches!(error.code, "outcome_unknown" | "upstream_failed")) =>
-                {
-                    false
+            .filter(|key| !self.results.contains_key(key))
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let local = query_workflow::check_local_result_authorities(pool, ctx, &pending).await?;
+        self.finish_keys(ctx, pending, local, failure).await
+    }
+
+    async fn finish_keys(
+        &mut self,
+        ctx: &AccessContext,
+        pending: Vec<ResultKey>,
+        local: HashMap<ResultKey, bool>,
+        failure: ResultProofFailure,
+    ) -> Result<()> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut need_platform = BTreeSet::new();
+        for key in &pending {
+            if local.get(key) == Some(&true) {
+                let pair = (key.0.clone(), key.1.clone());
+                if !self.platform_errors.contains_key(&pair) {
+                    need_platform.insert(pair);
                 }
-                Err(error) => return Err(error),
+            }
+        }
+        if !need_platform.is_empty() {
+            let pairs: Vec<_> = need_platform.into_iter().collect();
+            let verdicts = check_platform_authorities(&ctx.user_id, &pairs).await;
+            for (pair, verdict) in verdicts {
+                match verdict {
+                    Ok(()) => {
+                        self.platform_errors.insert(pair, None);
+                    }
+                    Err(error)
+                        if super::personal_assets::unavailable_text(&error)
+                            || error.code == "invalid_evidence" =>
+                    {
+                        self.platform_errors.insert(pair, Some(error.code));
+                    }
+                    Err(error)
+                        if matches!(failure, ResultProofFailure::HideHistoricalOutput)
+                            && matches!(error.code, "outcome_unknown" | "upstream_failed") =>
+                    {
+                        self.platform_errors.insert(pair, Some(error.code));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        for key in pending {
+            let local_ok = local.get(&key).copied().unwrap_or(false);
+            let allowed = if !local_ok {
+                false
+            } else {
+                let pair = (key.0.clone(), key.1.clone());
+                match self.platform_errors.get(&pair).copied() {
+                    Some(None) => true,
+                    Some(Some("result_expired")) => key.2,
+                    Some(Some(code))
+                        if matches!(code, "outcome_unknown" | "upstream_failed")
+                            && matches!(failure, ResultProofFailure::Propagate) =>
+                    {
+                        return Err(Error::new(code));
+                    }
+                    Some(Some(_)) | None => false,
+                }
             };
-            entry.insert(allowed);
+            self.results.insert(key, allowed);
         }
         Ok(())
     }
@@ -431,6 +522,9 @@ impl CheckedTextResults {
         for (key, allowed) in other.results {
             self.results.entry(key).or_insert(allowed);
         }
+        for (pair, verdict) in other.platform_errors {
+            self.platform_errors.entry(pair).or_insert(verdict);
+        }
         self.denied_queries.extend(other.denied_queries);
     }
 
@@ -438,8 +532,30 @@ impl CheckedTextResults {
         self.results.insert(key, allowed);
     }
 
+    pub(super) fn record_platform_verdict(
+        &mut self,
+        query: &str,
+        result: &str,
+        error_code: Option<&'static str>,
+    ) {
+        self.platform_errors
+            .insert((query.into(), result.into()), error_code);
+    }
+
+    pub(super) fn platform_verdict(
+        &self,
+        query: &str,
+        result: &str,
+    ) -> Option<Option<&'static str>> {
+        self.platform_errors
+            .get(&(query.into(), result.into()))
+            .copied()
+    }
+
     pub(super) fn record_result(&mut self, query: &str, result: &str) {
         self.record_checked_result((query.into(), result.into(), false), true);
+        self.record_checked_result((query.into(), result.into(), true), true);
+        self.record_platform_verdict(query, result, None);
     }
 
     pub(super) fn record_denied_query(&mut self, query: &str) {
@@ -475,26 +591,31 @@ pub async fn validate_in_tx(
     if !valid {
         return Err(Error::new("stale_context"));
     }
+    if !has_sources(snapshot) {
+        return Ok(Vec::new());
+    }
     let historical = matches!(usage, AuthorityUse::Historical);
     let references = ASSETS
         .iter()
         .flat_map(|key| items(&snapshot[*key]))
         .map(|r| pair(&r[0], &r[1]))
         .collect::<Result<BTreeSet<_>>>()?;
-    let ids: Vec<_> = references.iter().map(|r| r.0.clone()).collect();
-    let enabled = assets::enabled_sources_in_tx(tx, ctx, &ids).await?;
     let mut asset_refs = Vec::new();
-    for reference in references {
-        match enabled.get(&reference) {
-            Some(dependencies) => {
-                for dependency in dependencies {
-                    if !asset_refs.contains(dependency) {
-                        asset_refs.push(dependency.clone());
+    if !references.is_empty() {
+        let ids: Vec<_> = references.iter().map(|r| r.0.clone()).collect();
+        let enabled = assets::enabled_sources_in_tx(tx, ctx, &ids).await?;
+        for reference in references {
+            match enabled.get(&reference) {
+                Some(dependencies) => {
+                    for dependency in dependencies {
+                        if !asset_refs.contains(dependency) {
+                            asset_refs.push(dependency.clone());
+                        }
                     }
                 }
+                None if historical && enabled.keys().any(|(id, _)| id == &reference.0) => {}
+                None => return Err(Error::new("stale_context")),
             }
-            None if historical && enabled.keys().any(|(id, _)| id == &reference.0) => {}
-            None => return Err(Error::new("stale_context")),
         }
     }
     let mut refs = asset_refs.clone();
@@ -504,29 +625,33 @@ pub async fn validate_in_tx(
             refs.push(reference);
         }
     }
-    let refs = Value::Array(refs);
-    if historical {
-        knowledge::history_check_refs_in_tx(tx, ctx, &refs).await?;
-    } else {
-        knowledge::check_delivered_refs_in_tx(tx, ctx, &refs).await?;
+    if !refs.is_empty() {
+        let refs = Value::Array(refs);
+        if historical {
+            knowledge::history_check_refs_in_tx(tx, ctx, &refs).await?;
+        } else {
+            knowledge::check_delivered_refs_in_tx(tx, ctx, &refs).await?;
+        }
     }
     let mut revisions = Vec::new();
     for r in items(&snapshot["sources"]) {
         let (id, version) = pair(&r[0], &r[1])?;
         revisions.push((id, (!historical).then(|| epoch(&version)).transpose()?));
     }
-    let metas = knowledge_sources::read_metas_in_tx(tx, ctx, &revisions).await?;
-    if !historical
-        && revisions.iter().any(|(id, revision)| {
-            let meta = &metas[id];
-            meta["complete"] != true
-                || meta["current_version"]
-                    .as_str()
-                    .and_then(|v| v.parse().ok())
-                    != *revision
-        })
-    {
-        return Err(Error::new("stale_source"));
+    if !revisions.is_empty() {
+        let metas = knowledge_sources::read_metas_in_tx(tx, ctx, &revisions).await?;
+        if !historical
+            && revisions.iter().any(|(id, revision)| {
+                let meta = &metas[id];
+                meta["complete"] != true
+                    || meta["current_version"]
+                        .as_str()
+                        .and_then(|v| v.parse().ok())
+                        != *revision
+            })
+        {
+            return Err(Error::new("stale_source"));
+        }
     }
     for record in items(&snapshot["historical_analyses"]) {
         if let Some(sources) = record["actual_sources"]
@@ -595,6 +720,10 @@ pub async fn merge_run_in_tx(tx: &mut AppTx<'_>, run: &str, dependencies: &Value
 pub async fn extend_run_in_tx(tx: &mut AppTx<'_>, run: &str, data: &Value) -> Result<()> {
     let mut snapshot = empty();
     observe(&mut snapshot, data)?;
+    // 工具回执不含可登记来源时跳过读写 agent_runs 与 pi_checkpoints，减少 3 条 SQL。
+    if !has_sources(&snapshot) {
+        return Ok(());
+    }
     merge_run_in_tx(tx, run, &snapshot).await
 }
 

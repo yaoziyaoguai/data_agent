@@ -1,13 +1,16 @@
 use crate::{
     contracts,
-    modules::queries,
+    modules::{analysis, conversations, knowledge, queries},
     persistence::AppTx,
-    types::{AccessContext, Error, Result},
+    types::{AccessContext, Error, Result, epoch, fingerprint},
 };
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde_json::{Value, json};
 use sqlx::MySqlPool;
-use std::{collections::BTreeMap, str::FromStr};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    str::FromStr,
+};
 
 mod comparisons;
 
@@ -242,7 +245,7 @@ fn render(input: &Value, sources: &BTreeMap<String, (Value, Value)>) -> Result<S
     Ok(output)
 }
 
-// present与prepare共用同一来源核验：读原查询、对回执结果、保留原任务/条件身份。
+// present与prepare共用同一来源核验：单批读原查询与条件、去重并发核平台权限与结果。
 async fn verified_sources(
     pool: &MySqlPool,
     ctx: &AccessContext,
@@ -251,38 +254,166 @@ async fn verified_sources(
     input: &Value,
     checked: &mut super::context_authority::CheckedTextResults,
 ) -> Result<(Vec<Value>, BTreeMap<String, (Value, Value)>)> {
-    let mut sources = BTreeMap::new();
-    let mut references = Vec::new();
-    for source in input["sources"]
+    let source_items = input["sources"]
         .as_array()
-        .ok_or(crate::types::Error::new("invalid_input"))?
-    {
+        .ok_or(Error::new("invalid_input"))?;
+    let mut ordered_qids = Vec::with_capacity(source_items.len());
+    let mut seen_qids = HashSet::new();
+    for source in source_items {
         let qid = text(source, "query_id")?;
-        let query = super::query_workflow::read(pool, ctx, qid).await?;
-        let conditions = json!({"task_id":query["task_id"],"condition_version":query["condition_version"],
-            "data_range":"按原查询条件解释", "findings":[{"text":"结果引用核对","calculation":"","limitations":["以实际返回范围为准"],
-            "knowledge_refs":[],"figures":[],"query_refs":[source]}]});
-        let (_, mut results) = super::analysis_evidence::validate_sources_and_results(
+        if !seen_qids.insert(qid.to_owned()) {
+            return Err(Error::new("invalid_evidence"));
+        }
+        ordered_qids.push(qid.to_owned());
+    }
+    let map_stale = |error: Error| {
+        if matches!(error.code, "stale_knowledge" | "stale_source") {
+            Error::new("stale_context")
+        } else {
+            error
+        }
+    };
+    let mut tx = AppTx::begin(pool).await?;
+    conversations::assert_readable_in_tx(&mut tx, ctx, cid).await?;
+    let loaded = queries::read_map_in_tx(&mut tx, ctx, &ordered_qids).await?;
+    let mut conditions_cache: HashMap<(String, u64), Value> = HashMap::new();
+    let mut adoptable_refs = Vec::new();
+    let mut seen_adoptable = HashSet::new();
+    let mut query_refs = Vec::new();
+    let mut seen_query_refs = HashSet::new();
+    let mut snapshot_by_fp: HashMap<String, Value> = HashMap::new();
+    let mut snapshots: HashMap<String, Value> = HashMap::new();
+    let mut pairs = Vec::with_capacity(source_items.len());
+    for source in source_items {
+        let qid = text(source, "query_id")?;
+        let query = loaded.get(qid).ok_or(Error::new("not_available"))?;
+        let task_id = text(query, "task_id")?;
+        let cond_ver = epoch(text(query, "condition_version")?)?;
+        let cond_key = (task_id.to_owned(), cond_ver);
+        if let std::collections::hash_map::Entry::Vacant(entry) = conditions_cache.entry(cond_key) {
+            let cond =
+                analysis::read_evidence_conditions_in_tx(&mut tx, ctx, cid, task_id, cond_ver)
+                    .await
+                    .map_err(map_stale)?;
+            for r in cond["knowledge_refs"]
+                .as_array()
+                .ok_or(Error::new("invalid_input"))?
+            {
+                if seen_adoptable.insert(fingerprint(r)) {
+                    adoptable_refs.push(r.clone());
+                }
+            }
+            entry.insert(cond);
+        }
+        super::analysis_evidence::assert_query(query, cid, query, source)?;
+        if queries::is_confirmation_message_in_tx(&mut tx, ctx, qid, message_id).await? {
+            return Err(Error::new("invalid_evidence"));
+        }
+        let refs = &query["knowledge_refs"];
+        if let Some(items) = refs.as_array().filter(|items| !items.is_empty()) {
+            for r in items {
+                if seen_query_refs.insert(fingerprint(r)) {
+                    query_refs.push(r.clone());
+                }
+            }
+            let fp = fingerprint(refs);
+            let snapshot = if let Some(cached) = snapshot_by_fp.get(&fp) {
+                cached.clone()
+            } else {
+                let s = knowledge::semantic_snapshot_in_tx(&mut tx, ctx, refs).await?;
+                snapshot_by_fp.insert(fp, s.clone());
+                s
+            };
+            snapshots.insert(qid.to_owned(), snapshot);
+        }
+        pairs.push((qid.to_owned(), text(source, "result_ref")?.to_owned()));
+    }
+    if !adoptable_refs.is_empty() {
+        super::knowledge::check_adoptable_refs_in_tx(&mut tx, ctx, &Value::Array(adoptable_refs))
+            .await
+            .map_err(map_stale)?;
+    }
+    if !query_refs.is_empty() {
+        super::knowledge::check_refs_in_tx(&mut tx, ctx, &Value::Array(query_refs))
+            .await
+            .map_err(map_stale)?;
+    }
+    tx.commit().await?;
+
+    let verdicts = super::context_authority::check_platform_authorities(&ctx.user_id, &pairs).await;
+    for (qid, result_ref) in &pairs {
+        match verdicts.get(&(qid.clone(), result_ref.clone())) {
+            Some(Ok(())) => checked.record_result(qid, result_ref),
+            Some(Err(error)) => return Err(map_stale(Error::new(error.code))),
+            None => return Err(Error::new("unavailable")),
+        }
+    }
+    let mut fetched = BTreeMap::new();
+    if pairs.len() == 1 {
+        let qid = &pairs[0].0;
+        let result = super::query_workflow::fetch_saved_results_for_query(
             pool,
             ctx,
-            cid,
-            message_id,
-            &conditions,
-            checked,
+            &loaded[qid],
+            snapshots.get(qid),
+            true,
         )
         .await
-        .map_err(|error| {
-            if matches!(error.code, "stale_knowledge" | "stale_source") {
-                Error::new("stale_context")
-            } else {
-                error
-            }
-        })?;
-        let result = results
+        .map_err(map_stale)?;
+        fetched.insert(qid.clone(), result);
+    } else if pairs.len() > 1 {
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+        let mut set = tokio::task::JoinSet::new();
+        for (qid, _) in &pairs {
+            let qid = qid.clone();
+            let query = loaded[&qid].clone();
+            let snapshot = snapshots.get(&qid).cloned();
+            let pool = pool.clone();
+            let ctx = ctx.clone();
+            let semaphore = semaphore.clone();
+            set.spawn(async move {
+                let _permit = semaphore.acquire_owned().await;
+                let res = super::query_workflow::fetch_saved_results_for_query(
+                    &pool,
+                    &ctx,
+                    &query,
+                    snapshot.as_ref(),
+                    true,
+                )
+                .await;
+                (qid, res)
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            let (qid, res) = joined.map_err(|_| Error::new("unavailable"))?;
+            fetched.insert(qid, res.map_err(map_stale)?);
+        }
+    }
+    let mut sources = BTreeMap::new();
+    let mut references = Vec::with_capacity(source_items.len());
+    for source in source_items {
+        let qid = text(source, "query_id")?;
+        let query = loaded[qid].clone();
+        let result = fetched
             .remove(qid)
             .ok_or(Error::new("result_unavailable"))?;
-        if result["result_ref"] != source["result_ref"] || sources.contains_key(qid) {
+        if result["result_ref"] != source["result_ref"] {
             return Err(Error::new("invalid_evidence"));
+        }
+        for column in source["columns"]
+            .as_array()
+            .ok_or(Error::new("invalid_input"))?
+        {
+            if result["columns"]
+                .as_array()
+                .ok_or(Error::new("result_unavailable"))?
+                .iter()
+                .filter(|c| c["name"] == *column)
+                .count()
+                != 1
+            {
+                return Err(Error::new("invalid_evidence"));
+            }
         }
         references.push(json!({"query_id":qid,"result_ref":source["result_ref"],"task_id":query["task_id"],"condition_version":query["condition_version"]}));
         sources.insert(qid.to_owned(), (query, result));
@@ -352,22 +483,48 @@ pub(super) async fn check_sources_in_tx(
     answer: &Value,
     checked: &super::context_authority::CheckedTextResults,
 ) -> Result<Value> {
-    let mut sources = super::context_authority::empty();
-    for reference in answer["sources"]
+    let refs = answer["sources"]
         .as_array()
-        .ok_or(Error::new("invalid_evidence"))?
-    {
-        let query = queries::read_in_tx(tx, ctx, text(reference, "query_id")?).await?;
-        super::analysis_evidence::assert_query(&query, cid, reference, reference)?;
-        let authority = super::query_workflow::validate_text_in_tx(
-            tx,
-            ctx,
-            cid,
-            text(reference, "query_id")?,
-            checked,
-        )
-        .await?;
+        .ok_or(Error::new("invalid_evidence"))?;
+    let qids: Vec<String> = refs
+        .iter()
+        .map(|r| text(r, "query_id").map(str::to_owned))
+        .collect::<Result<Vec<_>>>()?;
+    let loaded = queries::read_map_in_tx(tx, ctx, &qids).await?;
+    if !refs.is_empty() {
+        conversations::assert_readable_in_tx(tx, ctx, cid).await?;
+    }
+    let mut sources = super::context_authority::empty();
+    let mut all_query_refs = Vec::new();
+    let mut seen_refs = HashSet::new();
+    for reference in refs {
+        let qid = text(reference, "query_id")?;
+        let query = loaded.get(qid).ok_or(Error::new("not_available"))?;
+        super::analysis_evidence::assert_query(query, cid, reference, reference)?;
+        if !checked.allows_query(qid) {
+            return Err(Error::new("stale_context"));
+        }
+        let authority = super::context_authority::from_sources(query)?;
+        if !checked.allows(&authority, false) {
+            return Err(Error::new("stale_context"));
+        }
+        for r in query["knowledge_refs"]
+            .as_array()
+            .ok_or(Error::new("invalid_input"))?
+        {
+            if seen_refs.insert(fingerprint(r)) {
+                all_query_refs.push(r.clone());
+            }
+        }
         super::context_authority::merge(&mut sources, &authority)?;
+    }
+    if !all_query_refs.is_empty() {
+        super::knowledge::check_refs_in_tx(tx, ctx, &Value::Array(all_query_refs))
+            .await
+            .map_err(|error| match error.code {
+                "not_available" => Error::new("stale_context"),
+                _ => error,
+            })?;
     }
     let result_sources = super::context_authority::from_sources(answer)?;
     if !checked.allows(&result_sources, false) {

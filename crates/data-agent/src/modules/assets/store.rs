@@ -43,7 +43,24 @@ pub async fn list_in_tx(
     ctx: &AccessContext,
     active: bool,
 ) -> Result<Vec<Value>> {
-    let rows=sqlx::query("SELECT p.body,p.owner_id,p.visibility,(SELECT j.state FROM personal_memory_index_jobs j WHERE j.asset_id=p.id AND j.asset_version=p.version AND j.owner_id=p.owner_id AND j.space_id=p.space_id AND j.index_target=? LIMIT 1) AS index_state FROM personal_assets p WHERE (owner_id=? OR (visibility='space' AND kind='skill')) AND space_id=? AND state<>'deleted' AND (?=0 OR state='enabled') ORDER BY id").bind(super::memory_provider::index_target()).bind(&ctx.user_id).bind(&ctx.space_id).bind(active).fetch_all(tx.connection()).await?;
+    // 借唯一索引 (owner_id,space_id,asset_id,asset_version,index_target) 左连接记忆索引状态，
+    // 替代逐行相关子查询且对 skill 行零命中开销。
+    let rows = sqlx::query(
+        "SELECT p.body,p.owner_id,p.visibility,j.state AS index_state \
+         FROM personal_assets p \
+         LEFT JOIN personal_memory_index_jobs j \
+           ON p.kind='memory' AND j.owner_id=p.owner_id AND j.space_id=p.space_id \
+          AND j.asset_id=p.id AND j.asset_version=p.version AND j.index_target=? \
+         WHERE (p.owner_id=? OR (p.visibility='space' AND p.kind='skill')) \
+           AND p.space_id=? AND p.state<>'deleted' AND (?=0 OR p.state='enabled') \
+         ORDER BY p.id",
+    )
+    .bind(super::memory_provider::index_target())
+    .bind(&ctx.user_id)
+    .bind(&ctx.space_id)
+    .bind(active)
+    .fetch_all(tx.connection())
+    .await?;
     Ok(rows.iter().map(body_with_sources).collect())
 }
 pub async fn enabled_sources_in_tx(

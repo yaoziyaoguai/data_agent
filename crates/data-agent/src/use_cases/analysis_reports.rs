@@ -1,3 +1,5 @@
+mod chart_results;
+
 use crate::{
     contracts::{self, generated::SaveAnalysisReport},
     modules::{analysis, conversations, queries},
@@ -6,9 +8,9 @@ use crate::{
 };
 use serde_json::{Value, json};
 use sqlx::MySqlPool;
-use std::collections::BTreeMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
+pub(super) fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
     value[key].as_str().ok_or(Error::new("invalid_input"))
 }
 
@@ -22,7 +24,7 @@ fn revoked_source(error: &Error) -> bool {
 }
 
 // 原始结果过期或暂不可读：只影响依赖该结果重建的图表/明细，不隐藏报告正文。
-fn expired_source(error: &Error) -> bool {
+pub(super) fn expired_source(error: &Error) -> bool {
     matches!(error.code, "result_expired" | "result_unavailable")
 }
 
@@ -60,15 +62,15 @@ pub(super) fn evidence_authority(evidence: &Value) -> Result<Value> {
     super::context_authority::from_sources(&sources(evidence)?)
 }
 
-pub(super) async fn check_evidence_in_tx(
+async fn load_evidence_queries_in_tx(
     tx: &mut AppTx<'_>,
     ctx: &AccessContext,
     cid: &str,
-    evidence: &Value,
-    checked_text: &super::context_authority::CheckedTextResults,
-) -> Result<Value> {
-    let mut authority = super::context_authority::empty();
-    for item in evidence.as_array().ok_or(Error::new("invalid_evidence"))? {
+    evidence: &[Value],
+) -> Result<HashMap<String, Value>> {
+    let mut conditions_cache: HashMap<(String, u64), Value> = HashMap::new();
+    let mut query_ids = BTreeSet::new();
+    for item in evidence {
         let reference = &item["reference"];
         if reference["conversation_id"] != cid {
             return Err(Error::new("invalid_evidence"));
@@ -78,38 +80,88 @@ pub(super) async fn check_evidence_in_tx(
         if current != *item {
             return Err(Error::new("invalid_evidence"));
         }
-        let conditions = analysis::read_evidence_conditions_in_tx(
-            tx,
-            ctx,
-            cid,
-            text(reference, "task_id")?,
-            epoch(text(reference, "condition_version")?)?,
-        )
-        .await?;
-        if conditions != item["conditions"] {
+        let task_id = text(reference, "task_id")?;
+        let cond_ver = epoch(text(reference, "condition_version")?)?;
+        let cond_key = (task_id.to_owned(), cond_ver);
+        let conditions = if let Some(cached) = conditions_cache.get(&cond_key) {
+            cached
+        } else {
+            let loaded =
+                analysis::read_evidence_conditions_in_tx(tx, ctx, cid, task_id, cond_ver).await?;
+            conditions_cache.entry(cond_key).or_insert(loaded)
+        };
+        if *conditions != item["conditions"] {
             return Err(Error::new("invalid_evidence"));
         }
-        // 每份依据分别核对原归属；报告所在任务不能把另一版本的查询改标为当前结果。
         for dependency in item["validated_sources"]["result_dependencies"]
             .as_array()
             .ok_or(Error::new("invalid_evidence"))?
         {
-            let query = queries::read_in_tx(tx, ctx, text(dependency, "query_id")?).await?;
-            super::analysis_evidence::assert_query(&query, cid, reference, dependency)?;
-            super::knowledge::check_refs_in_tx(tx, ctx, &query["knowledge_refs"]).await?;
-            let query_authority = super::query_workflow::validate_text_in_tx(
-                tx,
-                ctx,
-                cid,
-                text(dependency, "query_id")?,
-                checked_text,
-            )
-            .await?;
+            query_ids.insert(text(dependency, "query_id")?.to_owned());
+        }
+    }
+    let ids: Vec<String> = query_ids.into_iter().collect();
+    let loaded = queries::read_map_in_tx(tx, ctx, &ids).await?;
+    for item in evidence {
+        let reference = &item["reference"];
+        for dependency in item["validated_sources"]["result_dependencies"]
+            .as_array()
+            .ok_or(Error::new("invalid_evidence"))?
+        {
+            let qid = text(dependency, "query_id")?;
+            let query = loaded.get(qid).ok_or(Error::new("not_available"))?;
+            super::analysis_evidence::assert_query(query, cid, reference, dependency)?;
+        }
+    }
+    Ok(loaded)
+}
+
+pub(super) async fn check_evidence_in_tx(
+    tx: &mut AppTx<'_>,
+    ctx: &AccessContext,
+    cid: &str,
+    evidence: &Value,
+    checked_text: &super::context_authority::CheckedTextResults,
+) -> Result<Value> {
+    let items = evidence.as_array().ok_or(Error::new("invalid_evidence"))?;
+    let loaded = load_evidence_queries_in_tx(tx, ctx, cid, items).await?;
+    if !loaded.is_empty() {
+        conversations::assert_readable_in_tx(tx, ctx, cid).await?;
+    }
+    let mut authority = super::context_authority::empty();
+    let mut all_refs = Vec::new();
+    let mut seen_refs = HashSet::new();
+    let mut push_refs = |refs: &Value| -> Result<()> {
+        for r in refs.as_array().ok_or(Error::new("invalid_input"))? {
+            if seen_refs.insert(fingerprint(r)) {
+                all_refs.push(r.clone());
+            }
+        }
+        Ok(())
+    };
+    // 每份依据分别核对原归属；报告所在任务不能把另一版本的查询改标为当前结果。
+    for item in items {
+        for dependency in item["validated_sources"]["result_dependencies"]
+            .as_array()
+            .ok_or(Error::new("invalid_evidence"))?
+        {
+            let qid = text(dependency, "query_id")?;
+            let query = &loaded[qid];
+            push_refs(&query["knowledge_refs"])?;
+            if !checked_text.allows_query(qid) {
+                return Err(Error::new("stale_context"));
+            }
+            let query_authority = super::context_authority::from_sources(query)?;
+            if !checked_text.allows(&query_authority, false) {
+                return Err(Error::new("stale_context"));
+            }
             super::context_authority::merge(&mut authority, &query_authority)?;
         }
     }
     let adopted = sources(evidence)?;
-    super::knowledge::check_refs_in_tx(tx, ctx, &adopted["knowledge_refs"]).await?;
+    push_refs(&adopted["knowledge_refs"])?;
+    // 汇总全部查询与依据的去重知识引用，单次批量校验，避免 2N+1 次重复查库。
+    super::knowledge::check_refs_in_tx(tx, ctx, &Value::Array(all_refs)).await?;
     let selected = super::context_authority::from_sources(&adopted)?;
     if !checked_text.allows(&selected, false) {
         return Err(Error::new("stale_context"));
@@ -121,180 +173,56 @@ pub(super) async fn check_evidence_in_tx(
 // 历史展示核验（04切片7）：已存报告在普通语义改版后仍完整展示。依据行必须
 // 原样存在且归属不变；条件与结论引用的知识按记录版本存档读取，版本漂移不算
 // 失效；查询依赖只核归属与形状。撤权、删除、停用仍按限制类失败整份隐藏。
+async fn check_report_history_loaded_in_tx(
+    tx: &mut AppTx<'_>,
+    ctx: &AccessContext,
+    cid: &str,
+    report: &Value,
+    include_query_refs: bool,
+) -> Result<HashMap<String, Value>> {
+    let items = report["evidence"]
+        .as_array()
+        .ok_or(Error::new("invalid_evidence"))?;
+    let loaded = load_evidence_queries_in_tx(tx, ctx, cid, items).await?;
+    let mut all_refs = Vec::new();
+    let mut seen_refs = HashSet::new();
+    let mut push_refs = |refs: &Value| -> Result<()> {
+        for r in refs.as_array().ok_or(Error::new("invalid_input"))? {
+            if seen_refs.insert(fingerprint(r)) {
+                all_refs.push(r.clone());
+            }
+        }
+        Ok(())
+    };
+    for item in items {
+        push_refs(&item["conditions"]["knowledge_refs"])?;
+        push_refs(&item["validated_sources"]["knowledge_refs"])?;
+        for finding in item["findings"]
+            .as_array()
+            .ok_or(Error::new("invalid_evidence"))?
+        {
+            push_refs(&finding["knowledge_refs"])?;
+        }
+    }
+    if include_query_refs {
+        for query in loaded.values() {
+            push_refs(&query["knowledge_refs"])?;
+        }
+    }
+    // 汇总整份报告的知识引用后单批核验，去重同对象与共享来源查询。
+    super::knowledge::history_check_refs_in_tx(tx, ctx, &Value::Array(all_refs)).await?;
+    Ok(loaded)
+}
+
 pub(super) async fn check_report_history_in_tx(
     tx: &mut AppTx<'_>,
     ctx: &AccessContext,
     cid: &str,
     report: &Value,
 ) -> Result<()> {
-    let mut all_refs = Vec::new();
-    for item in report["evidence"]
-        .as_array()
-        .ok_or(Error::new("invalid_evidence"))?
-    {
-        let reference = &item["reference"];
-        if reference["conversation_id"] != cid {
-            return Err(Error::new("invalid_evidence"));
-        }
-        let current =
-            analysis::read_evidence_in_tx(tx, ctx, text(reference, "evidence_id")?).await?;
-        if current != *item {
-            return Err(Error::new("invalid_evidence"));
-        }
-        let conditions = analysis::read_evidence_conditions_in_tx(
-            tx,
-            ctx,
-            cid,
-            text(reference, "task_id")?,
-            epoch(text(reference, "condition_version")?)?,
-        )
-        .await?;
-        if conditions != item["conditions"] {
-            return Err(Error::new("invalid_evidence"));
-        }
-        all_refs.extend(
-            conditions["knowledge_refs"]
-                .as_array()
-                .ok_or(Error::new("invalid_input"))?
-                .iter()
-                .cloned(),
-        );
-        all_refs.extend(
-            item["validated_sources"]["knowledge_refs"]
-                .as_array()
-                .ok_or(Error::new("invalid_input"))?
-                .iter()
-                .cloned(),
-        );
-        for finding in item["findings"]
-            .as_array()
-            .ok_or(Error::new("invalid_evidence"))?
-        {
-            all_refs.extend(
-                finding["knowledge_refs"]
-                    .as_array()
-                    .ok_or(Error::new("invalid_input"))?
-                    .iter()
-                    .cloned(),
-            );
-        }
-        for dependency in item["validated_sources"]["result_dependencies"]
-            .as_array()
-            .ok_or(Error::new("invalid_evidence"))?
-        {
-            let query = queries::read_in_tx(tx, ctx, text(dependency, "query_id")?).await?;
-            super::analysis_evidence::assert_query(&query, cid, reference, dependency)?;
-        }
-    }
-    // 汇总整份报告的知识引用后单批核验，去重同对象与共享来源查询。
-    super::knowledge::history_check_refs_in_tx(tx, ctx, &Value::Array(all_refs)).await?;
-    Ok(())
-}
-
-/// 保存路径（current_use）仍要求全部采纳结果当前有效：过期依据不能借新报告
-/// 版本重新采用；旧数据只保留在已存展示里。
-async fn result_sources(
-    pool: &MySqlPool,
-    ctx: &AccessContext,
-    evidence: &Value,
-    charts: &Value,
-) -> Result<Vec<Value>> {
-    let adopted = sources(evidence)?;
-    for reference in adopted["result_dependencies"]
-        .as_array()
-        .ok_or(crate::types::Error::new("invalid_input"))?
-    {
-        super::query_workflow::result_authority(
-            pool,
-            ctx,
-            text(reference, "query_id")?,
-            text(reference, "result_ref")?,
-        )
-        .await?;
-    }
-    let mut results = BTreeMap::new();
-    for chart in charts.as_array().ok_or(Error::new("invalid_input"))? {
-        if !adopted["result_dependencies"]
-            .as_array()
-            .ok_or(crate::types::Error::new("invalid_input"))?
-            .iter()
-            .any(|r| r["query_id"] == chart["query_id"] && r["result_ref"] == chart["result_ref"])
-        {
-            return Err(Error::new("invalid_evidence"));
-        }
-        let qid = text(chart, "query_id")?;
-        if !results.contains_key(qid) {
-            results.insert(
-                qid.to_owned(),
-                super::query_workflow::collect_saved_results(pool, ctx, qid).await?,
-            );
-        }
-        let query = super::query_workflow::read(pool, ctx, qid).await?;
-        queries::validate_report_chart(chart, &query, &results[qid])?;
-    }
-    Ok(results.into_values().collect())
-}
-
-/// 展示路径（history_display）逐图表收集：依赖过期的图表数据不可用（省略该
-/// 结果，界面按缺失呈现），报告正文保留；撤权类失败上抛整份限制。不自动重跑查询。
-async fn partial_chart_results(
-    pool: &MySqlPool,
-    ctx: &AccessContext,
-    evidence: &Value,
-    charts: &Value,
-) -> Result<Vec<Value>> {
-    let adopted = sources(evidence)?;
-    let mut results = BTreeMap::new();
-    for chart in charts.as_array().ok_or(Error::new("invalid_input"))? {
-        if !adopted["result_dependencies"]
-            .as_array()
-            .ok_or(crate::types::Error::new("invalid_input"))?
-            .iter()
-            .any(|r| r["query_id"] == chart["query_id"] && r["result_ref"] == chart["result_ref"])
-        {
-            return Err(Error::new("invalid_evidence"));
-        }
-        let qid = text(chart, "query_id")?;
-        // 图表数据可用性按结果状态判定：只有原始结果过期（过期类）才省略该图；
-        // 语义改版的版本漂移不隐藏已存结果数据（04切片7），撤权类上抛整份限制。
-        let mut unavailable = false;
-        if let Err(error) = super::query_workflow::result_state_authority(
-            pool,
-            ctx,
-            qid,
-            text(chart, "result_ref")?,
-        )
+    check_report_history_loaded_in_tx(tx, ctx, cid, report, false)
         .await
-        {
-            if matches!(error.code, "forbidden" | "not_available") {
-                return Err(error);
-            }
-            if expired_source(&error) {
-                unavailable = true;
-            } else if !matches!(
-                error.code,
-                "stale_context" | "stale_knowledge" | "invalid_input"
-            ) {
-                return Err(error);
-            }
-        }
-        if !unavailable && !results.contains_key(qid) {
-            match super::query_workflow::collect_saved_results_for_display(pool, ctx, qid).await {
-                Ok(collected) => {
-                    results.insert(qid.to_owned(), collected);
-                }
-                // 展示收集已按历史规则核验引用：漂移不报错，撤权类如实上抛，
-                // 此处只有真实结果过期才按缺图处理。
-                Err(error) if expired_source(&error) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        if let Some(saved) = results.get(qid) {
-            let query = super::query_workflow::read(pool, ctx, qid).await?;
-            queries::validate_report_chart(chart, &query, saved)?;
-        }
-    }
-    Ok(results.into_values().collect())
+        .map(|_| ())
 }
 
 /// 读取已有依据与结果不会创建查询；网络检查在事务外，正式保存前重新核对同一引用。
@@ -306,7 +234,7 @@ pub async fn validate_sources(
     checked_text: &mut super::context_authority::CheckedTextResults,
 ) -> Result<Value> {
     let mut tx = AppTx::begin(pool).await?;
-    conversations::lock_conversation_in_tx(&mut tx, ctx, cid).await?;
+    conversations::assert_readable_in_tx(&mut tx, ctx, cid).await?;
     analysis::assert_current_in_tx(
         &mut tx,
         cid,
@@ -314,30 +242,78 @@ pub async fn validate_sources(
         epoch(text(input, "condition_version")?)?,
     )
     .await?;
-    let mut evidence = Vec::new();
+    let mut evidence_items = Vec::new();
     for id in input["evidence_ids"]
         .as_array()
-        .ok_or(crate::types::Error::new("invalid_input"))?
+        .ok_or(Error::new("invalid_input"))?
     {
-        evidence.push(
+        evidence_items.push(
             analysis::read_evidence_in_tx(
                 &mut tx,
                 ctx,
-                id.as_str()
-                    .ok_or(crate::types::Error::new("invalid_input"))?,
+                id.as_str().ok_or(Error::new("invalid_input"))?,
             )
             .await?,
         );
     }
-    let evidence = json!(evidence);
-    let authorities = [evidence_authority(&evidence)?];
+    let loaded = load_evidence_queries_in_tx(&mut tx, ctx, cid, &evidence_items).await?;
+    let evidence = json!(evidence_items);
+    let adopted = sources(&evidence)?;
+    let mut all_refs = Vec::new();
+    let mut seen_refs = HashSet::new();
+    for query in loaded.values() {
+        for r in query["knowledge_refs"]
+            .as_array()
+            .ok_or(Error::new("invalid_input"))?
+        {
+            if seen_refs.insert(fingerprint(r)) {
+                all_refs.push(r.clone());
+            }
+        }
+    }
+    for r in adopted["knowledge_refs"]
+        .as_array()
+        .ok_or(Error::new("invalid_input"))?
+    {
+        if seen_refs.insert(fingerprint(r)) {
+            all_refs.push(r.clone());
+        }
+    }
+    super::knowledge::check_refs_in_tx(&mut tx, ctx, &Value::Array(all_refs)).await?;
+    let prepared_charts =
+        chart_results::prepare_save_charts_in_tx(&mut tx, ctx, &adopted, &input["charts"], &loaded)
+            .await?;
     tx.commit().await?;
-    checked_text.include(pool, ctx, &authorities, false).await?;
-    let mut tx = AppTx::begin(pool).await?;
-    conversations::lock_conversation_in_tx(&mut tx, ctx, cid).await?;
-    check_evidence_in_tx(&mut tx, ctx, cid, &evidence, checked_text).await?;
-    tx.commit().await?;
-    result_sources(pool, ctx, &evidence, &input["charts"]).await?;
+
+    let mut pairs = Vec::new();
+    let mut seen_pairs = BTreeSet::new();
+    for reference in adopted["result_dependencies"]
+        .as_array()
+        .ok_or(Error::new("invalid_input"))?
+    {
+        let qid = text(reference, "query_id")?.to_owned();
+        let result_ref = text(reference, "result_ref")?.to_owned();
+        if seen_pairs.insert((qid.clone(), result_ref.clone())) {
+            pairs.push((qid, result_ref));
+        }
+    }
+    let verdicts = super::context_authority::check_platform_authorities(&ctx.user_id, &pairs).await;
+    for (qid, result_ref) in &pairs {
+        match verdicts.get(&(qid.clone(), result_ref.clone())) {
+            Some(Ok(())) => checked_text.record_result(qid, result_ref),
+            Some(Err(error))
+                if super::personal_assets::unavailable_text(error)
+                    || error.code == "invalid_evidence" =>
+            {
+                checked_text.record_platform_verdict(qid, result_ref, Some(error.code));
+                checked_text.record_checked_result((qid.clone(), result_ref.clone(), false), false);
+                return Err(Error::new("stale_context"));
+            }
+            Some(Err(error)) => return Err(Error::new(error.code)),
+            None => return Err(Error::new("unavailable")),
+        }
+    }
+    chart_results::fetch_save_charts(pool, ctx, &input["charts"], &prepared_charts).await?;
     Ok(evidence)
 }
 
@@ -453,35 +429,104 @@ async fn read_view(
     checked_text: &mut super::context_authority::CheckedTextResults,
 ) -> Result<Value> {
     let mut tx = AppTx::begin(pool).await?;
-    conversations::lock_conversation_in_tx(&mut tx, ctx, cid).await?;
+    conversations::assert_readable_in_tx(&mut tx, ctx, cid).await?;
     let _task = analysis::read_task_in_tx(&mut tx, cid, task_id).await?;
     let report = analysis::read_report_in_tx(&mut tx, ctx, cid, task_id).await?;
     let reference = report["reference"].clone();
-    let history = check_report_history_in_tx(&mut tx, ctx, cid, &report).await;
-    let projection = super::historical_analysis::report_projection_with_sources(&report);
-    tx.commit().await?;
-    if let Err(error) = history {
-        if revoked_source(&error) {
-            return Ok(unavailable_view(&reference));
-        }
-        return Err(error);
-    }
-    // 全部实际来源包含标题、条件等间接来源，平台核验仍在事务外。
-    let projection = projection?;
-    let authority = &projection["actual_sources"]["authority"];
-    checked_text
-        .include(pool, ctx, std::slice::from_ref(authority), true)
-        .await?;
-    if !checked_text.allows(authority, true) {
-        return Ok(unavailable_view(&reference));
-    }
+    let loaded_queries =
+        match check_report_history_loaded_in_tx(&mut tx, ctx, cid, &report, true).await {
+            Ok(loaded) => loaded,
+            Err(error) if revoked_source(&error) => {
+                tx.commit().await?;
+                return Ok(unavailable_view(&reference));
+            }
+            Err(error) => return Err(error),
+        };
+    let projection = super::historical_analysis::report_projection_with_sources(&report)?;
     let no_charts = json!([]);
     let charts = if with_chart_results {
         &report["charts"]
     } else {
         &no_charts
     };
-    let chart_results = match partial_chart_results(pool, ctx, &report["evidence"], charts).await {
+    let prepared_charts =
+        if with_chart_results && charts.as_array().is_some_and(|items| !items.is_empty()) {
+            let adopted = sources(&report["evidence"])?;
+            match chart_results::prepare_display_charts_in_tx(
+                &mut tx,
+                ctx,
+                &adopted,
+                charts,
+                &loaded_queries,
+            )
+            .await
+            {
+                Ok(prepared) => prepared,
+                Err(error) if revoked_source(&error) => {
+                    tx.commit().await?;
+                    return Ok(unavailable_view(&reference));
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            chart_results::PreparedCharts::empty()
+        };
+    tx.commit().await?;
+
+    // 全部实际来源包含标题、条件等间接来源；平台权限单请求内去重并发核验一次。
+    let authority = &projection["actual_sources"]["authority"];
+    let keys = super::context_authority::result_keys(authority, true)?;
+    let mut pending_pairs = Vec::new();
+    let mut seen_pairs = BTreeSet::new();
+    for (qid, result_ref, _) in &keys {
+        if checked_text.platform_verdict(qid, result_ref).is_none()
+            && seen_pairs.insert((qid.clone(), result_ref.clone()))
+        {
+            pending_pairs.push((qid.clone(), result_ref.clone()));
+        }
+    }
+    if !pending_pairs.is_empty() {
+        let verdicts =
+            super::context_authority::check_platform_authorities(&ctx.user_id, &pending_pairs)
+                .await;
+        for ((qid, result_ref), verdict) in verdicts {
+            match verdict {
+                Ok(()) => checked_text.record_platform_verdict(&qid, &result_ref, None),
+                Err(error)
+                    if super::personal_assets::unavailable_text(&error)
+                        || error.code == "invalid_evidence" =>
+                {
+                    checked_text.record_platform_verdict(&qid, &result_ref, Some(error.code));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    for (qid, result_ref, historical) in keys {
+        let local_ok = loaded_queries.get(&qid).is_some_and(|q| {
+            q["execution_state"] == "succeeded"
+                && q["result_ref"].as_str() == Some(result_ref.as_str())
+        });
+        let allowed = local_ok
+            && match checked_text.platform_verdict(&qid, &result_ref) {
+                Some(None) => true,
+                Some(Some("result_expired")) => historical,
+                _ => false,
+            };
+        checked_text.record_checked_result((qid, result_ref, historical), allowed);
+    }
+    if !checked_text.allows(authority, true) {
+        return Ok(unavailable_view(&reference));
+    }
+    let chart_results = match chart_results::fetch_display_charts(
+        pool,
+        ctx,
+        charts,
+        &prepared_charts,
+        checked_text,
+    )
+    .await
+    {
         Ok(results) => results,
         Err(error) if revoked_source(&error) => {
             return Ok(unavailable_view(&reference));
@@ -489,7 +534,7 @@ async fn read_view(
         Err(error) => return Err(error),
     };
     let mut tx = AppTx::begin(pool).await?;
-    conversations::lock_conversation_in_tx(&mut tx, ctx, cid).await?;
+    conversations::assert_readable_in_tx(&mut tx, ctx, cid).await?;
     let latest = analysis::read_report_in_tx(&mut tx, ctx, cid, task_id).await?;
     if latest["reference"] != reference {
         return Err(Error::new("version_conflict"));
@@ -505,11 +550,14 @@ async fn read_view(
         }
         return Err(error);
     }
-    let current_projection = super::historical_analysis::report_projection_with_sources(&latest)?;
-    if current_projection != projection
-        || !checked_text.allows(&current_projection["actual_sources"]["authority"], true)
-    {
-        return Err(Error::new("version_conflict"));
+    if latest != report {
+        let current_projection =
+            super::historical_analysis::report_projection_with_sources(&latest)?;
+        if current_projection != projection
+            || !checked_text.allows(&current_projection["actual_sources"]["authority"], true)
+        {
+            return Err(Error::new("version_conflict"));
+        }
     }
     tx.commit().await?;
     let status = if changed {
@@ -566,7 +614,7 @@ async fn historical_page(
     input: &Value,
 ) -> Result<Value> {
     let mut tx = AppTx::begin(pool).await?;
-    conversations::lock_conversation_in_tx(&mut tx, ctx, cid).await?;
+    conversations::assert_readable_in_tx(&mut tx, ctx, cid).await?;
     check_report_history_in_tx(&mut tx, ctx, cid, &view["report"]).await?;
     view["historical_analysis"] =
         super::historical_analysis::report_projection_with_sources(&view["report"])?;
@@ -592,7 +640,7 @@ pub async fn read_for_agent(
         return Ok(json!({"page":view,"sources":null}));
     }
     let mut tx = AppTx::begin(pool).await?;
-    conversations::lock_conversation_in_tx(&mut tx, ctx, cid).await?;
+    conversations::assert_readable_in_tx(&mut tx, ctx, cid).await?;
     let report = analysis::read_report_in_tx(&mut tx, ctx, cid, text(input, "task_id")?).await?;
     // 严格核验与交付正文保持同一修订：read_view提交后可能并发保存新修订（如
     // 仅改标题），及早按reference比对以version_conflict失败，不让核验与
@@ -608,7 +656,7 @@ pub async fn read_for_agent(
         Ok(authorities) => {
             checked_text.include(pool, ctx, &authorities, false).await?;
             let mut tx = AppTx::begin(pool).await?;
-            conversations::lock_conversation_in_tx(&mut tx, ctx, cid).await?;
+            conversations::assert_readable_in_tx(&mut tx, ctx, cid).await?;
             let strict =
                 check_evidence_in_tx(&mut tx, ctx, cid, &report["evidence"], checked_text).await;
             tx.commit().await?;

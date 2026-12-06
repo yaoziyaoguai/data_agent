@@ -1,12 +1,12 @@
 use crate::{
     contracts,
-    modules::{analysis, conversations, queries},
+    modules::{analysis, conversations, knowledge, queries},
     persistence::AppTx,
-    types::{AccessContext, Error, Result, epoch},
+    types::{AccessContext, Error, Result, epoch, fingerprint},
 };
 use serde_json::{Value, json};
 use sqlx::MySqlPool;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// 结果读取在事务外；保存前再次核对本地归属、条件与引用，避免网络占用业务锁。
 pub async fn validate_sources(
@@ -40,7 +40,7 @@ pub(super) async fn validate_sources_and_results(
     }
     let mut references = BTreeMap::<String, Value>::new();
     let mut tx = AppTx::begin(pool).await?;
-    conversations::lock_conversation_in_tx(&mut tx, ctx, cid).await?;
+    conversations::assert_readable_in_tx(&mut tx, ctx, cid).await?;
     let conditions = analysis::read_evidence_conditions_in_tx(
         &mut tx,
         ctx,
@@ -57,7 +57,6 @@ pub(super) async fn validate_sources_and_results(
     .await?;
     super::knowledge::check_adoptable_refs_in_tx(&mut tx, ctx, &conditions["knowledge_refs"])
         .await?;
-    tx.commit().await?;
     let mut knowledge_refs = conditions["knowledge_refs"]
         .as_array()
         .ok_or(crate::types::Error::new("invalid_input"))?
@@ -100,33 +99,111 @@ pub(super) async fn validate_sources_and_results(
             return Err(Error::new("invalid_evidence"));
         }
     }
-    // 保存范围与查询实际任务一致；空/部分结果仍可记录，但必须明确限制。
-    let mut results = BTreeMap::new();
-    let mut query_coverage = Vec::new();
+    let qids: Vec<String> = references.keys().cloned().collect();
+    let loaded = queries::read_map_in_tx(&mut tx, ctx, &qids).await?;
+    let mut all_query_refs = Vec::new();
+    let mut seen_refs = HashSet::new();
+    let mut snapshot_by_fp: HashMap<String, Value> = HashMap::new();
+    let mut snapshots: HashMap<String, Value> = HashMap::new();
     for (qid, reference) in &references {
-        let query = super::query_workflow::read(pool, ctx, qid).await?;
-        assert_query(&query, cid, input, reference)?;
-        let mut tx = AppTx::begin(pool).await?;
-        let just_submitted =
-            queries::is_confirmation_message_in_tx(&mut tx, ctx, qid, message_id).await?;
-        tx.commit().await?;
-        if just_submitted {
+        let query = loaded.get(qid).ok_or(Error::new("not_available"))?;
+        assert_query(query, cid, input, reference)?;
+        if queries::is_confirmation_message_in_tx(&mut tx, ctx, qid, message_id).await? {
             return Err(Error::new("invalid_evidence"));
         }
-        let result = super::query_workflow::collect_saved_results(pool, ctx, qid).await?;
+        let refs = &query["knowledge_refs"];
+        if let Some(items) = refs.as_array().filter(|items| !items.is_empty()) {
+            for r in items {
+                if seen_refs.insert(fingerprint(r)) {
+                    all_query_refs.push(r.clone());
+                }
+            }
+            let fp = fingerprint(refs);
+            let snapshot = if let Some(cached) = snapshot_by_fp.get(&fp) {
+                cached.clone()
+            } else {
+                let s = knowledge::semantic_snapshot_in_tx(&mut tx, ctx, refs).await?;
+                snapshot_by_fp.insert(fp, s.clone());
+                s
+            };
+            snapshots.insert(qid.clone(), snapshot);
+        }
+    }
+    if !all_query_refs.is_empty() {
+        super::knowledge::check_refs_in_tx(&mut tx, ctx, &Value::Array(all_query_refs)).await?;
+    }
+    tx.commit().await?;
+
+    // 保存范围与查询实际任务一致；单请求内去重并发查证平台权限与已保存结果。
+    let pairs: Vec<(String, String)> = references
+        .iter()
+        .map(|(qid, reference)| {
+            Ok((
+                qid.clone(),
+                reference["result_ref"]
+                    .as_str()
+                    .ok_or(Error::new("invalid_input"))?
+                    .to_owned(),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let verdicts = super::context_authority::check_platform_authorities(&ctx.user_id, &pairs).await;
+    for (qid, result_ref) in &pairs {
+        match verdicts.get(&(qid.clone(), result_ref.clone())) {
+            Some(Ok(())) => checked_text.record_result(qid, result_ref),
+            Some(Err(error)) => return Err(Error::new(error.code)),
+            None => return Err(Error::new("unavailable")),
+        }
+    }
+    let mut results = BTreeMap::new();
+    if pairs.len() == 1 {
+        let qid = &pairs[0].0;
+        let result = super::query_workflow::fetch_saved_results_for_query(
+            pool,
+            ctx,
+            &loaded[qid],
+            snapshots.get(qid),
+            true,
+        )
+        .await?;
+        results.insert(qid.clone(), result);
+    } else if pairs.len() > 1 {
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+        let mut set = tokio::task::JoinSet::new();
+        for (qid, _) in &pairs {
+            let qid = qid.clone();
+            let query = loaded[&qid].clone();
+            let snapshot = snapshots.get(&qid).cloned();
+            let pool = pool.clone();
+            let ctx = ctx.clone();
+            let semaphore = semaphore.clone();
+            set.spawn(async move {
+                let _permit = semaphore.acquire_owned().await;
+                let fetched = super::query_workflow::fetch_saved_results_for_query(
+                    &pool,
+                    &ctx,
+                    &query,
+                    snapshot.as_ref(),
+                    true,
+                )
+                .await;
+                (qid, fetched)
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            let (qid, fetched) = joined.map_err(|_| Error::new("unavailable"))?;
+            results.insert(qid, fetched?);
+        }
+    }
+    let mut query_coverage = Vec::with_capacity(references.len());
+    for (qid, reference) in &references {
+        let result = results.get(qid).ok_or(Error::new("result_unavailable"))?;
         if result["result_ref"] != reference["result_ref"] {
             return Err(Error::new("invalid_evidence"));
         }
-        checked_text.record_result(
-            qid,
-            reference["result_ref"]
-                .as_str()
-                .ok_or(crate::types::Error::new("invalid_input"))?,
-        );
         query_coverage.push(json!({"query_id":qid,"result_ref":result["result_ref"],
             "saved_row_count":result["saved_row_count"],"saved_result_complete":result["saved_result_complete"],
             "result_complete":result["result_complete"],"received_rows":result["rows"].as_array().ok_or(Error::new("result_unavailable"))?.len()}));
-        results.insert(qid.clone(), result);
     }
     for finding in input["findings"]
         .as_array()
@@ -318,51 +395,59 @@ pub async fn save_in_tx(
     )
     .await?;
     super::knowledge::check_adoptable_refs_in_tx(tx, ctx, &conditions["knowledge_refs"]).await?;
-    for reference in sources["result_dependencies"]
+    let deps = sources["result_dependencies"]
         .as_array()
-        .ok_or(Error::new("invalid_evidence"))?
-    {
-        let query = queries::read_in_tx(
-            tx,
-            ctx,
-            reference["query_id"]
+        .ok_or(Error::new("invalid_evidence"))?;
+    let qids: Vec<String> = deps
+        .iter()
+        .map(|r| {
+            r["query_id"]
                 .as_str()
-                .ok_or(Error::new("invalid_evidence"))?,
-        )
-        .await?;
-        assert_query(&query, cid, input, reference)?;
-        if queries::is_confirmation_message_in_tx(
-            tx,
-            ctx,
-            reference["query_id"]
-                .as_str()
-                .ok_or(Error::new("invalid_evidence"))?,
-            message_id,
-        )
-        .await?
-        {
+                .map(str::to_owned)
+                .ok_or(Error::new("invalid_evidence"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let loaded = queries::read_map_in_tx(tx, ctx, &qids).await?;
+    let mut merged_authority = super::context_authority::from_sources(sources)?;
+    let mut all_query_refs = Vec::new();
+    let mut seen_refs = HashSet::new();
+    for reference in deps {
+        let qid = reference["query_id"]
+            .as_str()
+            .ok_or(Error::new("invalid_evidence"))?;
+        let query = loaded.get(qid).ok_or(Error::new("not_available"))?;
+        assert_query(query, cid, input, reference)?;
+        if queries::is_confirmation_message_in_tx(tx, ctx, qid, message_id).await? {
             return Err(Error::new("invalid_evidence"));
         }
-        let query_authority = super::query_workflow::validate_text_in_tx(
-            tx,
-            ctx,
-            cid,
-            reference["query_id"]
-                .as_str()
-                .ok_or(Error::new("invalid_evidence"))?,
-            checked_text,
-        )
-        .await?;
+        if !checked_text.allows_query(qid) {
+            return Err(Error::new("stale_context"));
+        }
+        let query_authority = super::context_authority::from_sources(query)?;
+        if !checked_text.allows(&query_authority, false) {
+            return Err(Error::new("stale_context"));
+        }
+        for r in query["knowledge_refs"]
+            .as_array()
+            .ok_or(Error::new("invalid_input"))?
+        {
+            if seen_refs.insert(fingerprint(r)) {
+                all_query_refs.push(r.clone());
+            }
+        }
         // 引用成功结果也继承生成该查询时的来源，不能只留下结果自身的可读权限。
-        super::context_authority::merge_run_in_tx(tx, run_id, &query_authority).await?;
+        super::context_authority::merge(&mut merged_authority, &query_authority)?;
+    }
+    if !all_query_refs.is_empty() {
+        super::knowledge::check_refs_in_tx(tx, ctx, &Value::Array(all_query_refs))
+            .await
+            .map_err(|error| match error.code {
+                "not_available" => Error::new("stale_context"),
+                _ => error,
+            })?;
     }
     super::knowledge::check_adoptable_refs_in_tx(tx, ctx, &sources["knowledge_refs"]).await?;
-    super::context_authority::merge_run_in_tx(
-        tx,
-        run_id,
-        &super::context_authority::from_sources(sources)?,
-    )
-    .await?;
+    super::context_authority::merge_run_in_tx(tx, run_id, &merged_authority).await?;
     analysis::save_evidence_in_tx(
         tx,
         &tasks,

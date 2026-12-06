@@ -3,7 +3,13 @@ pub use saved_results::{
     agent_results, collect_saved_results, collect_saved_results_for_display, result_authority,
     results,
 };
-pub(super) use saved_results::{check_result_authority, result_state_authority};
+pub(super) use saved_results::{
+    agent_results_for_tool, check_local_result_authorities, check_local_result_authorities_in_tx,
+    fetch_saved_results_for_query, result_state_authority,
+};
+mod text_authority;
+pub use text_authority::check_text_results;
+use text_authority::{check_single_query_authority, protect_text_with_cache_in_tx};
 mod execution;
 pub(super) use execution::authorize_pending_execution;
 pub use execution::process_due;
@@ -16,86 +22,16 @@ use crate::{
 };
 use serde_json::{Value, json};
 use sqlx::MySqlPool;
-pub async fn check_text_results(
-    pool: &MySqlPool,
-    ctx: &AccessContext,
-    cid: &str,
-    qid: Option<&str>,
-) -> Result<super::context_authority::CheckedTextResults> {
-    let mut tx = AppTx::begin(pool).await?;
-    conversations::assert_readable_in_tx(&mut tx, ctx, cid).await?;
-    let mut historical = Vec::new();
-    let mut unexecuted = Vec::new();
-    for query in queries::list_in_tx(&mut tx, cid).await? {
-        if qid.is_some_and(|id| query["id"] != id) {
-            continue;
-        }
-        if ctx.table_access.is_some()
-            && query["result_ref"].is_null()
-            && let (Some(id), Some(sql)) = (query["id"].as_str(), query["sql"].as_str())
-        {
-            unexecuted.push((id.to_owned(), sql.to_owned(), query["parameters"].clone()));
-        }
-        let conditions = analysis::read_evidence_conditions_in_tx(
-            &mut tx,
-            ctx,
-            cid,
-            query["task_id"]
-                .as_str()
-                .ok_or(Error::new("invalid_input"))?,
-            epoch(
-                query["condition_version"]
-                    .as_str()
-                    .ok_or(Error::new("invalid_input"))?,
-            )?,
-        )
-        .await?;
-        match super::historical_analysis::query_projection_in_tx(&mut tx, ctx, &query, &conditions)
-            .await
-        {
-            Ok(entry) => historical.push(entry["actual_sources"]["authority"].clone()),
-            Err(error) if matches!(error.code, "stale_context" | "not_available") => (),
-            Err(error) => return Err(error),
-        }
-    }
-    tx.commit().await?;
-    let mut checked = super::context_authority::CheckedTextResults::default();
-    checked.include(pool, ctx, &historical, false).await?;
-    checked.include(pool, ctx, &historical, true).await?;
-    if let Some(access) = ctx.table_access.as_deref() {
-        for (id, sql, parameters) in unexecuted {
-            if queries::is_table_free_select(&sql) {
-                continue;
-            }
-            if access.unavailable {
-                checked.record_denied_query(&id);
-                continue;
-            }
-            match queries::platform::check_execution_access(ctx, &sql, &parameters).await {
-                Ok(()) => {}
-                Err(error)
-                    if matches!(
-                        error.code,
-                        "sql_not_supported" | "forbidden" | "not_available"
-                    ) =>
-                {
-                    checked.record_denied_query(&id);
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    }
-    Ok(checked)
-}
+use std::collections::HashMap;
 
-pub async fn validate_text_in_tx(
+pub(super) async fn validate_loaded_text_in_tx(
     tx: &mut AppTx<'_>,
     ctx: &AccessContext,
     cid: &str,
-    qid: &str,
+    query: &Value,
     checked: &super::context_authority::CheckedTextResults,
 ) -> Result<Value> {
-    let query = queries::read_in_tx(tx, ctx, qid).await?;
+    let qid = query["id"].as_str().ok_or(Error::new("not_available"))?;
     if query["conversation_id"] != cid {
         return Err(Error::new("not_available"));
     }
@@ -103,7 +39,7 @@ pub async fn validate_text_in_tx(
     if !checked.allows_query(qid) {
         return Err(Error::new("stale_context"));
     }
-    let authority = super::context_authority::from_sources(&query)?;
+    let authority = super::context_authority::from_sources(query)?;
     if !checked.allows(&authority, false) {
         return Err(Error::new("stale_context"));
     }
@@ -116,6 +52,17 @@ pub async fn validate_text_in_tx(
             _ => error,
         })?;
     Ok(authority)
+}
+
+pub async fn validate_text_in_tx(
+    tx: &mut AppTx<'_>,
+    ctx: &AccessContext,
+    cid: &str,
+    qid: &str,
+    checked: &super::context_authority::CheckedTextResults,
+) -> Result<Value> {
+    let query = queries::read_in_tx(tx, ctx, qid).await?;
+    validate_loaded_text_in_tx(tx, ctx, cid, &query, checked).await
 }
 
 pub fn control_projection(mut query: Value) -> Result<Value> {
@@ -246,12 +193,25 @@ pub async fn protect_text_in_tx(
 pub async fn list(pool: &MySqlPool, ctx: &AccessContext, cid: &str) -> Result<QueryList> {
     let checked = check_text_results(pool, ctx, cid, None).await?;
     let mut tx = AppTx::begin(pool).await?;
-    conversations::lock_conversation_in_tx(&mut tx, ctx, cid).await?;
+    conversations::assert_readable_in_tx(&mut tx, ctx, cid).await?;
     let queries = queries::list_in_tx(&mut tx, cid).await?;
-    let anchors = conversations::first_query_changed_seq_in_tx(&mut tx, cid).await?;
+    let anchors = if queries.is_empty() {
+        HashMap::new()
+    } else {
+        conversations::first_query_changed_seq_in_tx(&mut tx, cid).await?
+    };
+    let mut strict_refs_cache = HashMap::new();
     let mut views = Vec::with_capacity(queries.len());
     for mut query in queries {
-        protect_text_in_tx(&mut tx, ctx, cid, &mut query, &checked).await?;
+        protect_text_with_cache_in_tx(
+            &mut tx,
+            ctx,
+            cid,
+            &mut query,
+            &checked,
+            &mut strict_refs_cache,
+        )
+        .await?;
         let mut view: QueryView =
             serde_json::from_value(query).map_err(|_| Error::new("invalid_input"))?;
         view.timeline_event_seq = anchors.get(&view.id).cloned();
@@ -352,17 +312,14 @@ async fn query_location(pool: &MySqlPool, qid: &str) -> Result<crate::types::Run
 }
 
 pub async fn read(pool: &MySqlPool, ctx: &AccessContext, qid: &str) -> Result<Value> {
-    let location = query_location(pool, qid).await?;
-    access::authorize_owner(ctx, &location.owner_id, &location.space_id)?;
-    let checked = check_text_results(pool, ctx, &location.conversation_id, Some(qid)).await?;
+    let (cid, checked) = check_single_query_authority(pool, ctx, qid).await?;
     let mut tx = AppTx::begin(pool).await?;
-    conversations::lock_conversation_in_tx(&mut tx, ctx, &location.conversation_id).await?;
+    conversations::assert_readable_in_tx(&mut tx, ctx, &cid).await?;
     let mut v = queries::read_in_tx(&mut tx, ctx, qid).await?;
-    protect_text_in_tx(&mut tx, ctx, &location.conversation_id, &mut v, &checked).await?;
+    protect_text_in_tx(&mut tx, ctx, &cid, &mut v, &checked).await?;
     v["timeline_event_seq"] =
-        conversations::first_query_changed_seq_in_tx(&mut tx, &location.conversation_id)
+        conversations::first_query_changed_seq_for_query_in_tx(&mut tx, &cid, qid)
             .await?
-            .get(v["id"].as_str().unwrap_or(""))
             .map(|seq| json!(seq))
             .unwrap_or(Value::Null);
     tx.commit().await?;

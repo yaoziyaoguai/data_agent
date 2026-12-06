@@ -2,10 +2,53 @@ use super::{LockedConversation, assert_readable_in_tx, current};
 use crate::{
     live_changes::Change,
     persistence::AppTx,
-    types::{AccessContext, Error, Result},
+    types::{AccessContext, Error, Result, RunLocation},
 };
 use serde_json::{Value, json};
-use sqlx::Row;
+use sqlx::{MySqlPool, Row};
+
+// 合并定位会话归属与消息 request_id，把内部接口每次运行的两次串行查表压成一次 JOIN。
+pub async fn locate_conversation_request(
+    pool: &MySqlPool,
+    cid: &str,
+    message_id: &str,
+) -> Result<(RunLocation, String)> {
+    let row = sqlx::query(
+        "SELECT c.owner_id,c.space_id,COALESCE(m.request_id,m.id) AS request_id \
+         FROM conversations c JOIN conversation_messages m ON m.conversation_id=c.id \
+         WHERE c.id=? AND m.id=?",
+    )
+    .bind(cid)
+    .bind(message_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or(Error::new("not_available"))?;
+    Ok((
+        RunLocation {
+            conversation_id: cid.into(),
+            owner_id: row.get("owner_id"),
+            space_id: row.get("space_id"),
+        },
+        row.get("request_id"),
+    ))
+}
+
+// 只读快照路径校验可读性并同步返回最新事件序号，不持有 conversations FOR UPDATE 写锁。
+pub async fn read_conversation_head_in_tx(
+    tx: &mut AppTx<'_>,
+    context: &AccessContext,
+    cid: &str,
+) -> Result<u64> {
+    sqlx::query_scalar(
+        "SELECT event_seq FROM conversations WHERE id=? AND owner_id=? AND space_id=? AND deleted=FALSE",
+    )
+    .bind(cid)
+    .bind(&context.user_id)
+    .bind(&context.space_id)
+    .fetch_optional(tx.connection())
+    .await?
+    .ok_or(Error::new("not_available"))
+}
 
 pub async fn result_query_for_message_in_tx(
     tx: &mut AppTx<'_>,
@@ -65,6 +108,24 @@ pub async fn first_query_changed_seq_in_tx(
         })
         .collect())
 }
+// 单条查询首次 query_changed 事件序号，避免单查接口对整会话做 GROUP BY。
+pub async fn first_query_changed_seq_for_query_in_tx(
+    tx: &mut AppTx<'_>,
+    cid: &str,
+    qid: &str,
+) -> Result<Option<String>> {
+    let seq: Option<u64> = sqlx::query_scalar(
+        "SELECT MIN(event_seq) FROM conversation_events \
+         WHERE conversation_id=? AND event_type='query_changed' \
+         AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.query_id'))=?",
+    )
+    .bind(cid)
+    .bind(qid)
+    .fetch_one(tx.connection())
+    .await?;
+    Ok(seq.map(|value| value.to_string()))
+}
+
 // 每个报告首次analysis_report_saved事件的持久序号：报告卡在时间线中的稳定展示锚点。
 // 按conversation_id+report_id的全部已保存版本取MIN，不按当前版本或事件页筛选；单次窄查询，不逐报告N+1。
 pub async fn report_first_saved_seq_in_tx(
@@ -111,14 +172,13 @@ pub async fn append_event_in_tx(
   if row.get::<String,_>("event_type")!=event_type || row.get::<sqlx::types::Json<Value>,_>("payload").0!=payload {return Err(Error::new("idempotency_conflict"));}
   return Ok(json!({"event_seq":row.get::<u64,_>("event_seq").to_string()}));
  }
-    sqlx::query("UPDATE conversations SET event_seq=event_seq+1 WHERE id=?")
-        .bind(&locked.id)
-        .execute(tx.connection())
-        .await?;
-    let seq: u64 = sqlx::query_scalar("SELECT event_seq FROM conversations WHERE id=?")
-        .bind(&locked.id)
-        .fetch_one(tx.connection())
-        .await?;
+    // 利用 MySQL LAST_INSERT_ID(event_seq+1) 在 OK 包直接带回新序号，省去一次 SELECT 往返。
+    let updated =
+        sqlx::query("UPDATE conversations SET event_seq=LAST_INSERT_ID(event_seq+1) WHERE id=?")
+            .bind(&locked.id)
+            .execute(tx.connection())
+            .await?;
+    let seq = updated.last_insert_id();
     sqlx::query("INSERT INTO conversation_events(event_id,conversation_id,event_seq,event_type,payload) VALUES(?,?,?,?,?)").bind(event_id).bind(&locked.id).bind(seq).bind(event_type).bind(sqlx::types::Json(&payload)).execute(tx.connection()).await?;
     let event = json!({"schema_version":1,"event_seq":seq.to_string(),"event_id":event_id,"conversation_id":locked.id,"type":event_type,"payload":payload});
     tx.notify(Change::Timeline {
@@ -145,12 +205,30 @@ pub async fn event_page_in_tx(
     after: Option<u64>,
 ) -> Result<Vec<Value>> {
     current(tx, locked)?;
+    event_page_for_cid_in_tx(tx, &locked.id, before, after).await
+}
+
+pub async fn event_page_readable_in_tx(
+    tx: &mut AppTx<'_>,
+    cid: &str,
+    before: Option<u64>,
+    after: Option<u64>,
+) -> Result<Vec<Value>> {
+    event_page_for_cid_in_tx(tx, cid, before, after).await
+}
+
+async fn event_page_for_cid_in_tx(
+    tx: &mut AppTx<'_>,
+    cid: &str,
+    before: Option<u64>,
+    after: Option<u64>,
+) -> Result<Vec<Value>> {
     let rows = if let Some(after) = after {
         sqlx::query("SELECT * FROM conversation_events WHERE conversation_id=? AND event_seq>? ORDER BY event_seq LIMIT 1000")
-            .bind(&locked.id).bind(after).fetch_all(tx.connection()).await?
+            .bind(cid).bind(after).fetch_all(tx.connection()).await?
     } else {
         sqlx::query("SELECT * FROM conversation_events WHERE conversation_id=? AND (? IS NULL OR event_seq<?) ORDER BY event_seq DESC LIMIT 1000")
-            .bind(&locked.id).bind(before).bind(before).fetch_all(tx.connection()).await?
+            .bind(cid).bind(before).bind(before).fetch_all(tx.connection()).await?
     };
     let mut events: Vec<Value> = rows.iter().map(event_value).collect();
     if after.is_none() {
@@ -172,11 +250,21 @@ pub async fn output_event_range_in_tx(
     last: u64,
 ) -> Result<Vec<Value>> {
     current(tx, locked)?;
+    output_event_range_readable_in_tx(tx, &locked.id, attempt, first, last).await
+}
+
+pub async fn output_event_range_readable_in_tx(
+    tx: &mut AppTx<'_>,
+    cid: &str,
+    attempt: &str,
+    first: u64,
+    last: u64,
+) -> Result<Vec<Value>> {
     let rows = sqlx::query(
         "SELECT * FROM conversation_events WHERE conversation_id=? AND event_seq>=? AND event_seq<=? \
          AND event_type IN ('assistant_delta','assistant_committed','assistant_replaced') \
          AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.attempt_id'))=? ORDER BY event_seq",
-    ).bind(&locked.id).bind(first).bind(last).bind(attempt).fetch_all(tx.connection()).await?;
+    ).bind(cid).bind(first).bind(last).bind(attempt).fetch_all(tx.connection()).await?;
     Ok(rows.iter().map(event_value).collect())
 }
 

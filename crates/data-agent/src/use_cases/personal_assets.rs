@@ -5,10 +5,11 @@ use crate::{
     },
     modules::{access, analysis, assets, conversations, runtime},
     persistence::AppTx,
-    types::{AccessContext, Error, Result},
+    types::{AccessContext, Error, Result, fingerprint},
 };
 use serde_json::{Value, json};
 use sqlx::MySqlPool;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::context_authority::{self, AuthorityUse, CheckedTextResults};
 
@@ -248,16 +249,63 @@ pub(super) async fn retain_authorized_skills_in_tx(
     Ok(())
 }
 
-pub(super) async fn project_skill_in_tx(
+fn collect_skill_result_keys<'a>(
+    assets: impl Iterator<Item = &'a Value>,
+) -> Result<Vec<context_authority::ResultKey>> {
+    let mut keys = BTreeSet::new();
+    for asset in assets {
+        if asset.get("skill_sources").is_some() {
+            let authority = skill_authority(asset)?;
+            keys.extend(context_authority::result_keys(&authority, false)?);
+        }
+    }
+    Ok(keys.into_iter().collect())
+}
+
+// 同事务内按非结果来源指纹去重技能依赖校验（query_results 已由 checked.allows 逐项核验），
+// 消除共享相同知识/父技能依赖的多个查询派生技能在同列表内的重复查库。
+async fn project_skill_cached_in_tx(
     tx: &mut AppTx<'_>,
     ctx: &AccessContext,
     asset: &mut Value,
     checked: &CheckedTextResults,
+    cache: &mut HashMap<String, bool>,
 ) -> Result<()> {
-    if let Err(error) = validate_skill_in_tx(tx, ctx, asset, checked).await {
-        if !unavailable_text(&error) {
-            return Err(error);
+    let authority = skill_authority(asset)?;
+    let valid = if !checked.allows(&authority, false) {
+        false
+    } else if !context_authority::has_sources(&authority) {
+        true
+    } else {
+        let key = fingerprint(&json!([
+            &authority["knowledge"],
+            &authority["knowledge_entries"],
+            &authority["sources"],
+            &authority["memories"],
+            &authority["skills"],
+            &authority["source_skills"],
+            &authority["historical_analyses"],
+        ]));
+        if let Some(&cached) = cache.get(&key) {
+            cached
+        } else {
+            let ok = match context_authority::validate_in_tx(
+                tx,
+                ctx,
+                &authority,
+                AuthorityUse::Text(checked),
+            )
+            .await
+            {
+                Ok(_) => true,
+                Err(error) if unavailable_text(&error) => false,
+                Err(error) => return Err(error),
+            };
+            cache.insert(key, ok);
+            ok
         }
+    };
+    if !valid {
         assets::hide_skill_text(asset);
     }
     asset
@@ -265,6 +313,28 @@ pub(super) async fn project_skill_in_tx(
         .ok_or(crate::types::Error::new("unavailable"))?
         .remove("skill_sources");
     Ok(())
+}
+
+pub(super) async fn project_skill_in_tx(
+    tx: &mut AppTx<'_>,
+    ctx: &AccessContext,
+    asset: &mut Value,
+    checked: &CheckedTextResults,
+) -> Result<()> {
+    project_skill_cached_in_tx(tx, ctx, asset, checked, &mut HashMap::new()).await
+}
+
+async fn check_skill_keys_from_tx(
+    mut tx: AppTx<'_>,
+    ctx: &AccessContext,
+    keys: &[context_authority::ResultKey],
+) -> Result<CheckedTextResults> {
+    let local =
+        super::query_workflow::check_local_result_authorities_in_tx(&mut tx, ctx, keys).await?;
+    tx.commit().await?;
+    let mut checked = CheckedTextResults::default();
+    checked.finish_with_local(ctx, local, false).await?;
+    Ok(checked)
 }
 
 pub(super) async fn project_receipt(
@@ -281,8 +351,13 @@ pub(super) async fn project_receipt(
     if let Some(proof) = assets::version_skill_sources_in_tx(&mut tx, &asset).await? {
         asset["skill_sources"] = proof;
     }
-    tx.commit().await?;
-    let checked = checked_skills(pool, ctx, std::iter::once(&asset)).await?;
+    let keys = collect_skill_result_keys(std::iter::once(&asset))?;
+    if keys.is_empty() {
+        project_skill_in_tx(&mut tx, ctx, &mut asset, &CheckedTextResults::default()).await?;
+        tx.commit().await?;
+        return Ok(asset);
+    }
+    let checked = check_skill_keys_from_tx(tx, ctx, &keys).await?;
     let mut tx = AppTx::begin(pool).await?;
     project_skill_in_tx(&mut tx, ctx, &mut asset, &checked).await?;
     tx.commit().await?;
@@ -292,8 +367,8 @@ pub(super) async fn project_receipt(
 pub async fn read(pool: &MySqlPool, ctx: &AccessContext, id: &str) -> Result<Value> {
     let mut tx = AppTx::begin(pool).await?;
     let mut item = assets::read_with_sources_in_tx(&mut tx, ctx, id, false).await?;
-    tx.commit().await?;
     if item["state"] == "draft" {
+        tx.commit().await?;
         let draft = super::skill_drafts::read(pool, ctx, id).await?;
         if draft["status"] != "pending" {
             return Err(Error::new("stale_context"));
@@ -302,47 +377,50 @@ pub async fn read(pool: &MySqlPool, ctx: &AccessContext, id: &str) -> Result<Val
             item[key] = draft[key].clone();
         }
         item.as_object_mut()
-            .ok_or(crate::types::Error::new("unavailable"))?
+            .ok_or(Error::new("unavailable"))?
             .remove("skill_sources");
     } else if item["kind"] == "skill" {
-        let checked = checked_skills(pool, ctx, std::iter::once(&item)).await?;
+        let keys = collect_skill_result_keys(std::iter::once(&item))?;
+        if keys.is_empty() {
+            project_skill_in_tx(&mut tx, ctx, &mut item, &CheckedTextResults::default()).await?;
+            tx.commit().await?;
+            return Ok(item);
+        }
+        let checked = check_skill_keys_from_tx(tx, ctx, &keys).await?;
         let mut tx = AppTx::begin(pool).await?;
         item = assets::read_with_sources_in_tx(&mut tx, ctx, id, false).await?;
         project_skill_in_tx(&mut tx, ctx, &mut item, &checked).await?;
+        tx.commit().await?;
+    } else {
         tx.commit().await?;
     }
     Ok(item)
 }
 
-pub async fn list(pool: &MySqlPool, ctx: &AccessContext) -> Result<Value> {
-    let mut tx = AppTx::begin(pool).await?;
-    let rows = assets::list_in_tx(&mut tx, ctx, false).await?;
-    tx.commit().await?;
-    let checked = checked_skills(
-        pool,
-        ctx,
-        rows.iter().filter(|asset| asset["state"] != "draft"),
-    )
-    .await?;
-    let mut tx = AppTx::begin(pool).await?;
-    let mut v = assets::list_in_tx(&mut tx, ctx, false).await?;
+async fn finish_list_in_tx(
+    tx: &mut AppTx<'_>,
+    ctx: &AccessContext,
+    mut v: Vec<Value>,
+    checked: &CheckedTextResults,
+) -> Result<Value> {
     let expired = if v.iter().any(|asset| asset["state"] == "draft") {
-        let refs = assets::skill_drafts::pending_references_in_tx(&mut tx, ctx).await?;
-        let ids = refs
-            .iter()
-            .map(|reference| reference.task_id.as_str())
-            .collect::<Vec<_>>();
-        let versions = analysis::active_condition_versions_in_tx(&mut tx, &ids).await?;
+        let refs = assets::skill_drafts::pending_references_in_tx(tx, ctx).await?;
+        let ids: Vec<_> = refs.iter().map(|r| r.task_id.as_str()).collect();
+        let versions = if ids.is_empty() {
+            HashMap::new()
+        } else {
+            analysis::active_condition_versions_in_tx(tx, &ids).await?
+        };
         refs.into_iter()
-            .filter_map(|reference| {
-                (versions.get(&reference.task_id) != Some(&reference.condition_version))
-                    .then_some(reference.draft_id)
+            .filter_map(|r| {
+                (versions.get(&r.task_id) != Some(&r.condition_version)).then_some(r.draft_id)
             })
-            .collect::<std::collections::HashSet<_>>()
+            .collect::<HashSet<_>>()
     } else {
-        std::collections::HashSet::new()
+        HashSet::new()
     };
     let can_admin = access::is_super_maintainer(ctx)?;
+    let mut validation_cache = HashMap::new();
     for asset in &mut v {
         asset["can_edit"] = json!(assets::can_edit(ctx, asset, can_admin));
         if asset["state"] == "draft" {
@@ -362,11 +440,27 @@ pub async fn list(pool: &MySqlPool, ctx: &AccessContext) -> Result<Value> {
                 draft.insert("scope".into(), json!("原任务条件已变化或任务已取消"));
             }
         } else if asset["kind"] == "skill" {
-            project_skill_in_tx(&mut tx, ctx, asset, &checked).await?;
+            project_skill_cached_in_tx(tx, ctx, asset, checked, &mut validation_cache).await?;
         }
     }
+    Ok(json!({"assets": v}))
+}
+
+pub async fn list(pool: &MySqlPool, ctx: &AccessContext) -> Result<Value> {
+    let mut tx = AppTx::begin(pool).await?;
+    let rows = assets::list_in_tx(&mut tx, ctx, false).await?;
+    let keys = collect_skill_result_keys(rows.iter().filter(|asset| asset["state"] != "draft"))?;
+    if keys.is_empty() {
+        let result = finish_list_in_tx(&mut tx, ctx, rows, &CheckedTextResults::default()).await?;
+        tx.commit().await?;
+        return Ok(result);
+    }
+    let checked = check_skill_keys_from_tx(tx, ctx, &keys).await?;
+    let mut tx = AppTx::begin(pool).await?;
+    let rows = assets::list_in_tx(&mut tx, ctx, false).await?;
+    let result = finish_list_in_tx(&mut tx, ctx, rows, &checked).await?;
     tx.commit().await?;
-    Ok(json!({"assets":v}))
+    Ok(result)
 }
 pub async fn save(
     pool: &MySqlPool,
@@ -542,28 +636,22 @@ pub async fn publish(
     tx.commit().await?;
     Ok(value)
 }
-pub async fn selections(
-    pool: &MySqlPool,
+async fn finish_selections_in_tx(
+    tx: &mut AppTx<'_>,
     ctx: &AccessContext,
     cid: &str,
-    after: &str,
+    mut rows: Vec<Value>,
+    change_blocked: bool,
+    checked: &CheckedTextResults,
 ) -> Result<Value> {
-    let mut tx = AppTx::begin(pool).await?;
-    conversations::lock_conversation_in_tx(&mut tx, ctx, cid).await?;
-    let original = assets::selection_page_in_tx(&mut tx, ctx, cid, after).await?;
-    tx.commit().await?;
-    let checked = checked_skills(pool, ctx, original.iter().map(|row| &row["asset"])).await?;
-    let mut tx = AppTx::begin(pool).await?;
-    let conversation = conversations::lock_conversation_in_tx(&mut tx, ctx, cid).await?;
-    let change_blocked = selection_change_blocked_in_tx(&mut tx, &conversation).await?;
-    let mut rows = assets::selection_page_in_tx(&mut tx, ctx, cid, after).await?;
     let next = if rows.len() > 50 {
         rows.truncate(50);
         rows.last().map(|r| r["asset_id"].clone())
     } else {
         None
     };
-    let mut selections = Vec::new();
+    let mut validation_cache = HashMap::new();
+    let mut selections = Vec::with_capacity(rows.len());
     for row in rows {
         let asset = &row["asset"];
         let availability = if asset.is_null() {
@@ -577,7 +665,7 @@ pub async fn selections(
         };
         let mut asset = asset.clone();
         if !asset.is_null() {
-            project_skill_in_tx(&mut tx, ctx, &mut asset, &checked).await?;
+            project_skill_cached_in_tx(tx, ctx, &mut asset, checked, &mut validation_cache).await?;
         }
         let availability = if availability == "available" && asset["text_unavailable"] == true {
             "dependency_unavailable"
@@ -588,10 +676,43 @@ pub async fn selections(
         // 界面侧按自己的fallback文案渲染，不在后端投影里重复。
         selections.push(json!({"selection_id":row["selection_id"],"asset_id":row["asset_id"],"selected_version":row["selected_version"],"current_version":asset["version"],"name":asset["name"].clone(),"visibility":asset["visibility"],"owner_id":asset["owner_id"],"availability":availability}));
     }
-    tx.commit().await?;
     Ok(
         json!({"conversation_id":cid,"selections":selections,"next_after_id":next,"change_blocked":change_blocked}),
     )
+}
+
+pub async fn selections(
+    pool: &MySqlPool,
+    ctx: &AccessContext,
+    cid: &str,
+    after: &str,
+) -> Result<Value> {
+    let mut tx = AppTx::begin(pool).await?;
+    let conversation = conversations::lock_conversation_in_tx(&mut tx, ctx, cid).await?;
+    let original = assets::selection_page_in_tx(&mut tx, ctx, cid, after).await?;
+    let keys = collect_skill_result_keys(original.iter().map(|row| &row["asset"]))?;
+    if keys.is_empty() {
+        let change_blocked = selection_change_blocked_in_tx(&mut tx, &conversation).await?;
+        let result = finish_selections_in_tx(
+            &mut tx,
+            ctx,
+            cid,
+            original,
+            change_blocked,
+            &CheckedTextResults::default(),
+        )
+        .await?;
+        tx.commit().await?;
+        return Ok(result);
+    }
+    let checked = check_skill_keys_from_tx(tx, ctx, &keys).await?;
+    let mut tx = AppTx::begin(pool).await?;
+    let conversation = conversations::lock_conversation_in_tx(&mut tx, ctx, cid).await?;
+    let change_blocked = selection_change_blocked_in_tx(&mut tx, &conversation).await?;
+    let rows = assets::selection_page_in_tx(&mut tx, ctx, cid, after).await?;
+    let result = finish_selections_in_tx(&mut tx, ctx, cid, rows, change_blocked, &checked).await?;
+    tx.commit().await?;
+    Ok(result)
 }
 pub async fn suggestions(
     pool: &MySqlPool,

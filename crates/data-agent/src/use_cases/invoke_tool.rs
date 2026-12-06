@@ -13,15 +13,24 @@ pub async fn register_tool(
     input: &ToolInvocation,
 ) -> Result<Value> {
     let cid = runtime::locate_run(pool, &input.run_id).await?;
+    register_tool_with_cid(pool, context, &cid, input).await
+}
+
+pub async fn register_tool_with_cid(
+    pool: &MySqlPool,
+    context: &AccessContext,
+    cid: &str,
+    input: &ToolInvocation,
+) -> Result<Value> {
     let mut tx = AppTx::begin(pool).await?;
-    let conversation = conversations::lock_conversation_in_tx(&mut tx, context, &cid).await?;
+    let conversation = conversations::lock_conversation_in_tx(&mut tx, context, cid).await?;
     conversations::assert_turn_in_tx(
         &tx,
         &conversation,
         &input.run_id,
         epoch(&input.lease_epoch)?,
     )?;
-    let run = runtime::lock_run_in_tx(&mut tx, &input.run_id, &cid).await?;
+    let run = runtime::lock_run_in_tx(&mut tx, &input.run_id, cid).await?;
     let fp = fingerprint(
         &serde_json::to_value(&input.arguments)
             .map_err(|_| crate::types::Error::new("unavailable"))?,
@@ -52,9 +61,18 @@ pub async fn invoke_tool(
     input: ToolInvocation,
 ) -> Result<Value> {
     let cid = runtime::locate_run(pool, &input.run_id).await?;
+    invoke_tool_with_cid(pool, context, &cid, input).await
+}
+
+pub async fn invoke_tool_with_cid(
+    pool: &MySqlPool,
+    context: &AccessContext,
+    cid: &str,
+    input: ToolInvocation,
+) -> Result<Value> {
     let mut tx = AppTx::begin(pool).await?;
-    let conversation = conversations::lock_conversation_in_tx(&mut tx, context, &cid).await?;
-    let run = runtime::lock_run_in_tx(&mut tx, &input.run_id, &cid).await?;
+    let conversation = conversations::lock_conversation_in_tx(&mut tx, context, cid).await?;
+    let run = runtime::lock_run_in_tx(&mut tx, &input.run_id, cid).await?;
     let tool = runtime::lock_tool_call_in_tx(&mut tx, &run, &input.sdk_tool_call_id)
         .await?
         .ok_or(Error::new("version_conflict"))?;
@@ -79,7 +97,7 @@ pub async fn invoke_tool(
     if run.state != "running" {
         return Err(Error::new("lease_lost"));
     }
-    let tasks = analysis::lock_tasks_in_tx(&mut tx, &cid).await?;
+    let tasks = analysis::lock_tasks_in_tx(&mut tx, cid).await?;
     let receipt = analysis::create_task_in_tx(
         &mut tx,
         &tasks,

@@ -6,7 +6,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use sqlx::MySqlPool;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::context_authority::{self, AuthorityUse, CheckedTextResults};
 
@@ -76,74 +76,130 @@ fn bind_result_dependencies(output: &mut runtime::OutputHistory) {
     }
 }
 
-async fn history_readable(
+async fn history_readable_cached(
     tx: &mut AppTx<'_>,
     context: &AccessContext,
     checked: &CheckedTextResults,
     authority: &Value,
+    cache: &mut HashMap<String, bool>,
 ) -> Result<bool> {
     if !checked.allows(authority, true) {
         return Ok(false);
     }
-    match context_authority::validate_in_tx(tx, context, authority, AuthorityUse::Historical).await
-    {
-        Ok(_) => Ok(true),
-        Err(error)
-            if super::personal_assets::unavailable_text(&error)
-                || matches!(error.code, "invalid_evidence" | "stale_source") =>
-        {
-            Ok(false)
-        }
-        Err(error) => Err(error),
+    if !context_authority::has_sources(authority) {
+        return Ok(true);
     }
+    let key = fingerprint(authority);
+    if let Some(&cached) = cache.get(&key) {
+        return Ok(cached);
+    }
+    let readable =
+        match context_authority::validate_in_tx(tx, context, authority, AuthorityUse::Historical)
+            .await
+        {
+            Ok(_) => true,
+            Err(error)
+                if super::personal_assets::unavailable_text(&error)
+                    || matches!(error.code, "invalid_evidence" | "stale_source") =>
+            {
+                false
+            }
+            Err(error) => return Err(error),
+        };
+    cache.insert(key, readable);
+    Ok(readable)
 }
 
-// 快照与 SSE 重放只投影原提交的来源边界。平台核权放在事务外，已提交的原文无需重建。
-async fn project_output_history(
-    pool: &MySqlPool,
+fn delta_seqs_by_attempt(events: &[Value]) -> Result<HashMap<String, Vec<u64>>> {
+    let mut map: HashMap<String, Vec<u64>> = HashMap::new();
+    for event in events {
+        if event["type"].as_str() == Some("assistant_delta")
+            && let Some(attempt) = event["payload"]["attempt_id"].as_str()
+        {
+            let seq = epoch(
+                event["payload"]["chunk_seq"]
+                    .as_str()
+                    .ok_or(Error::new("invalid_input"))?,
+            )?;
+            map.entry(attempt.to_owned()).or_default().push(seq);
+        }
+    }
+    Ok(map)
+}
+
+fn output_has_uncovered_delta(
+    output: &runtime::OutputHistory,
+    deltas: &HashMap<String, Vec<u64>>,
+) -> bool {
+    let Some(seqs) = deltas.get(&output.attempt_id) else {
+        return false;
+    };
+    if output.state != "committed" {
+        return true;
+    }
+    let Ok(units) = &output.units else {
+        return true;
+    };
+    seqs.iter().any(|&seq| {
+        !units.iter().any(|unit| {
+            unit.chunk_range.as_ref().is_some_and(|range| {
+                range.attempt_id == output.attempt_id && (range.first..=range.last).contains(&seq)
+            })
+        })
+    })
+}
+
+fn collect_output_result_keys(
+    outputs: &[runtime::OutputHistory],
+    deltas: &HashMap<String, Vec<u64>>,
+) -> Result<Vec<context_authority::ResultKey>> {
+    let mut keys = BTreeSet::new();
+    for output in outputs {
+        for unit in output.units.iter().flatten() {
+            for authority in &unit.authorities {
+                if context_authority::has_sources(authority) {
+                    keys.extend(context_authority::result_keys(authority, true)?);
+                }
+            }
+        }
+        if output_has_uncovered_delta(output, deltas)
+            && context_authority::has_sources(&output.delta_authority)
+        {
+            keys.extend(context_authority::result_keys(
+                &output.delta_authority,
+                true,
+            )?);
+        }
+    }
+    Ok(keys.into_iter().collect())
+}
+
+async fn apply_output_projections_in_tx(
+    tx: &mut AppTx<'_>,
     context: &AccessContext,
     cid: &str,
-    mut outputs: Vec<runtime::OutputHistory>,
+    outputs: Vec<runtime::OutputHistory>,
+    checked: &CheckedTextResults,
+    deltas: &HashMap<String, Vec<u64>>,
     events: &mut [Value],
 ) -> Result<HashMap<String, String>> {
     const RESTRICTED: &str = "部分内容因来源不可读而隐藏。";
-    if outputs.is_empty() {
-        return Ok(HashMap::new());
-    }
-    for output in &mut outputs {
-        bind_result_dependencies(output);
-    }
-    let authorities = outputs
-        .iter()
-        .flat_map(|output| {
-            output
-                .units
-                .iter()
-                .flatten()
-                .flat_map(|unit| unit.authorities.iter())
-                .chain(std::iter::once(&output.delta_authority))
-        })
-        .filter(|authority| context_authority::has_sources(authority))
-        .cloned()
-        .collect::<Vec<_>>();
-    let mut checked = CheckedTextResults::default();
-    checked
-        .include_output_history(pool, context, &authorities)
-        .await?;
-
-    let mut tx = AppTx::begin(pool).await?;
-    conversations::lock_conversation_in_tx(&mut tx, context, cid).await?;
-    let active = outputs
+    let active: Vec<String> = outputs
         .iter()
         .filter(|output| output.state != "committed")
         .map(|output| output.attempt_id.clone())
-        .collect::<Vec<_>>();
-    let mut current = runtime::read_output_history_in_tx(&mut tx, cid, &active)
-        .await?
-        .into_iter()
-        .map(|output| (output.attempt_id.clone(), output))
-        .collect::<HashMap<_, _>>();
-    let mut projections = HashMap::new();
+        .collect();
+    let mut current = if active.is_empty() {
+        HashMap::new()
+    } else {
+        runtime::read_output_history_in_tx(tx, cid, &active)
+            .await?
+            .into_iter()
+            .map(|output| (output.attempt_id.clone(), output))
+            .collect::<HashMap<_, _>>()
+    };
+    let mut cache = HashMap::new();
+    let mut projections = HashMap::with_capacity(outputs.len());
     for mut output in outputs {
         if output.state != "committed" {
             output = current
@@ -151,13 +207,15 @@ async fn project_output_history(
                 .ok_or(Error::new("not_available"))?;
             bind_result_dependencies(&mut output);
         }
+        let needs_delta = output_has_uncovered_delta(&output, deltas);
         let mut displayed = Vec::new();
         let mut chunks = Vec::new();
         let mut all_readable = output.units.is_ok();
         if let Ok(units) = output.units {
             for unit in units {
                 let readable =
-                    history_readable(&mut tx, context, &checked, &unit.authorities[0]).await?;
+                    history_readable_cached(tx, context, checked, &unit.authorities[0], &mut cache)
+                        .await?;
                 all_readable &= readable;
                 displayed.push(if readable {
                     unit.text
@@ -169,9 +227,11 @@ async fn project_output_history(
                 }
             }
         }
-        let delta_readable = output.state != "superseded"
+        let delta_readable = needs_delta
+            && output.state != "superseded"
             && all_readable
-            && history_readable(&mut tx, context, &checked, &output.delta_authority).await?;
+            && history_readable_cached(tx, context, checked, &output.delta_authority, &mut cache)
+                .await?;
         let body = if displayed.is_empty() {
             RESTRICTED.to_owned()
         } else {
@@ -182,7 +242,6 @@ async fn project_output_history(
             (output.state, body, chunks, delta_readable),
         );
     }
-    tx.commit().await?;
     for event in events {
         let Some(attempt) = event["payload"]["attempt_id"].as_str() else {
             continue;
@@ -217,6 +276,54 @@ async fn project_output_history(
         .collect())
 }
 
+// 快照与 SSE 重放只投影原提交的来源边界；无平台结果依赖时在首事务内单次完成。
+async fn project_output_history_from_tx(
+    pool: &MySqlPool,
+    mut tx: AppTx<'_>,
+    context: &AccessContext,
+    cid: &str,
+    mut outputs: Vec<runtime::OutputHistory>,
+    events: &mut [Value],
+) -> Result<HashMap<String, String>> {
+    if outputs.is_empty() {
+        tx.commit().await?;
+        return Ok(HashMap::new());
+    }
+    for output in &mut outputs {
+        bind_result_dependencies(output);
+    }
+    let deltas = delta_seqs_by_attempt(events)?;
+    let keys = collect_output_result_keys(&outputs, &deltas)?;
+    if keys.is_empty() && outputs.iter().all(|output| output.state == "committed") {
+        let states = apply_output_projections_in_tx(
+            &mut tx,
+            context,
+            cid,
+            outputs,
+            &CheckedTextResults::default(),
+            &deltas,
+            events,
+        )
+        .await?;
+        tx.commit().await?;
+        return Ok(states);
+    }
+    let local =
+        super::query_workflow::check_local_result_authorities_in_tx(&mut tx, context, &keys)
+            .await?;
+    tx.commit().await?;
+    let mut checked = CheckedTextResults::default();
+    checked.finish_with_local(context, local, true).await?;
+
+    let mut tx = AppTx::begin(pool).await?;
+    conversations::assert_readable_in_tx(&mut tx, context, cid).await?;
+    let states =
+        apply_output_projections_in_tx(&mut tx, context, cid, outputs, &checked, &deltas, events)
+            .await?;
+    tx.commit().await?;
+    Ok(states)
+}
+
 pub async fn list_history(
     pool: &MySqlPool,
     context: &AccessContext,
@@ -234,14 +341,31 @@ pub async fn read_events(
     cid: &str,
     after: u64,
 ) -> Result<Vec<Value>> {
+    read_events_with_context(pool, context, cid, after, false).await
+}
+
+pub async fn read_events_with_context(
+    pool: &MySqlPool,
+    context: &AccessContext,
+    cid: &str,
+    after: u64,
+    has_catalog: bool,
+) -> Result<Vec<Value>> {
     let mut tx = AppTx::begin(pool).await?;
     let mut events = conversations::read_events_in_tx(&mut tx, context, cid, after).await?;
     let outputs = read_output_history(&mut tx, cid, &events, None).await?;
-    tx.commit().await?;
-    if !outputs.is_empty() {
-        let context = super::knowledge::catalog_context(context).await?;
-        project_output_history(pool, &context, cid, outputs, &mut events).await?;
+    if outputs.is_empty() {
+        tx.commit().await?;
+        return Ok(events);
     }
+    if has_catalog {
+        project_output_history_from_tx(pool, tx, context, cid, outputs, &mut events).await?;
+        return Ok(events);
+    }
+    tx.commit().await?;
+    let context = super::knowledge::catalog_context(context).await?;
+    let tx = AppTx::begin(pool).await?;
+    project_output_history_from_tx(pool, tx, &context, cid, outputs, &mut events).await?;
     Ok(events)
 }
 
@@ -282,18 +406,13 @@ async fn task_states_in_tx(tx: &mut AppTx<'_>, cid: &str) -> Result<Vec<Value>> 
     Ok(tasks)
 }
 
-async fn run_states_in_tx(
-    tx: &mut AppTx<'_>,
-    ctx: &AccessContext,
-    cid: &str,
-) -> Result<Vec<Value>> {
-    // run身份由runtime提供，结果通知关联由conversations可信记录组合；不跨模块私表SQL。
-    let mut runs = runtime::read_runs_in_tx(tx, cid).await?;
-    let result_queries = conversations::result_query_map_in_tx(tx, cid).await?;
-    let activity = runtime::tool_activity_in_tx(tx, cid, None).await?;
-    let names = step_names(tx, ctx, activity.values()).await?;
-
-    for run in &mut runs {
+fn decorate_runs(
+    runs: &mut [Value],
+    result_queries: &HashMap<String, String>,
+    activity: &HashMap<String, runtime::ToolActivity>,
+    names: &HashMap<String, String>,
+) -> Result<()> {
+    for run in runs {
         let result_query_id = run["message_id"]
             .as_str()
             .and_then(|message| result_queries.get(message));
@@ -312,25 +431,56 @@ async fn run_states_in_tx(
                 run["activity_label"] = json!(label);
             }
             run["completed_steps"] = json!(activity.completed);
-            run["completed_step_summaries"] = json!(step_summaries(activity, &names));
+            run["completed_step_summaries"] = json!(step_summaries(activity, names));
         }
     }
+    Ok(())
+}
+
+async fn run_states_in_tx(
+    tx: &mut AppTx<'_>,
+    ctx: &AccessContext,
+    cid: &str,
+) -> Result<Vec<Value>> {
+    // run身份由runtime提供，结果通知关联由conversations可信记录组合；不跨模块私表SQL。
+    let mut runs = runtime::read_runs_in_tx(tx, cid).await?;
+    if runs.is_empty() {
+        return Ok(runs);
+    }
+    let result_queries = conversations::result_query_map_in_tx(tx, cid).await?;
+    let has_running = runs.iter().any(|run| run["state"] == "running");
+    let (activity, names) = if has_running {
+        let activity = runtime::tool_activity_in_tx(tx, cid, None).await?;
+        let names = step_names(tx, ctx, activity.values()).await?;
+        (activity, names)
+    } else {
+        (HashMap::new(), HashMap::new())
+    };
+    decorate_runs(&mut runs, &result_queries, &activity, &names)?;
     Ok(runs)
 }
 
-async fn step_names<'a>(
-    tx: &mut AppTx<'_>,
-    ctx: &AccessContext,
+fn activity_targets<'a>(
     activities: impl Iterator<Item = &'a runtime::ToolActivity>,
-) -> Result<HashMap<String, String>> {
-    let targets: HashSet<_> = activities
+) -> HashSet<String> {
+    activities
         .flat_map(|activity| {
             activity
                 .steps
                 .iter()
                 .flat_map(|step| step.target_ids.iter().cloned())
         })
-        .collect();
+        .collect()
+}
+
+async fn step_names_for_targets(
+    tx: &mut AppTx<'_>,
+    ctx: &AccessContext,
+    targets: HashSet<String>,
+) -> Result<HashMap<String, String>> {
+    if targets.is_empty() {
+        return Ok(HashMap::new());
+    }
     knowledge::candidate_meta_in_tx(tx, ctx, &targets.into_iter().collect::<Vec<_>>(), None)
         .await?
         .into_iter()
@@ -341,6 +491,14 @@ async fn step_names<'a>(
             Ok((id.to_owned(), name.to_owned()))
         })
         .collect()
+}
+
+async fn step_names<'a>(
+    tx: &mut AppTx<'_>,
+    ctx: &AccessContext,
+    activities: impl Iterator<Item = &'a runtime::ToolActivity>,
+) -> Result<HashMap<String, String>> {
+    step_names_for_targets(tx, ctx, activity_targets(activities)).await
 }
 
 fn step_summaries(
@@ -402,33 +560,32 @@ pub async fn read_page(
     loaded: Option<&[LoadedOutputRange]>,
 ) -> Result<Value> {
     let mut tx = AppTx::begin(pool).await?;
-    let conversation = conversations::lock_conversation_in_tx(&mut tx, context, cid).await?;
-    let mut events = conversations::event_page_in_tx(&mut tx, &conversation, before, after).await?;
+    let last = conversations::read_conversation_head_in_tx(&mut tx, context, cid).await?;
+    let mut events = conversations::event_page_readable_in_tx(&mut tx, cid, before, after).await?;
     let page_len = events.len();
     let mut loaded_counts = Vec::new();
     for range in loaded.into_iter().flatten() {
         let first = epoch(&range.first_event_seq)?;
-        let last = epoch(&range.last_event_seq)?;
-        if first > last {
+        let last_seq = epoch(&range.last_event_seq)?;
+        if first > last_seq {
             return Err(Error::new("invalid_input"));
         }
-        let cached = conversations::output_event_range_in_tx(
+        let cached = conversations::output_event_range_readable_in_tx(
             &mut tx,
-            &conversation,
+            cid,
             &range.attempt_id,
             first,
-            last,
+            last_seq,
         )
         .await?;
         loaded_counts.push((range, cached.len()));
         events.extend(cached);
     }
-    let last = conversations::last_event_seq_in_tx(&mut tx, &conversation).await?;
     let tasks = task_states_in_tx(&mut tx, cid).await?;
     let runs = run_states_in_tx(&mut tx, context, cid).await?;
     let outputs = read_output_history(&mut tx, cid, &events, loaded).await?;
-    tx.commit().await?;
-    let states = project_output_history(pool, context, cid, outputs, &mut events).await?;
+    let states =
+        project_output_history_from_tx(pool, tx, context, cid, outputs, &mut events).await?;
     let mut cached_events = events.split_off(page_len).into_iter();
     let mut output_projections = Vec::new();
     for (range, count) in loaded_counts {
