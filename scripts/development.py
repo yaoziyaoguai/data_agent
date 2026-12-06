@@ -303,18 +303,18 @@ def main():
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupt)
     try:
-        # 第一阶段：先并行拉起并就绪平台与可选记忆服务（api 启动初始化依赖它们）。
+        # 第一阶段：并行拉起平台、可选记忆、bridge 与 web（bridge 与 web 启动监听不依赖 platform 或 api）。
         foundation = ('platform', 'memory') if memory_provider == 'mem0' else ('platform',)
-        for name in foundation:
+        for name in (*foundation, 'bridge', 'web'):
             spawn_service(name)
+        # bridge 轻量监听最快就绪；先确认 /health 即可让其在后台与 platform/api 并行预热 Pi SDK。
+        wait_health('http://127.0.0.1:' + str(ports['bridge']) + '/health', processes, 'bridge', private)
         for name in foundation:
             wait_health('http://127.0.0.1:' + str(ports[name]) + '/health', processes, name, private)
-        # 第二阶段：并行拉起 api、bridge、web，消除串行等待窗口；逐项核对就绪并持续检查任一进程早退。
-        for name in ('api', 'bridge', 'web'):
-            spawn_service(name)
-        # API完成目录初始化后才监听；本机已观测57秒就绪，仅此启动阶段保留75秒预算，期间 bridge 与 web 并行初始化。
+        # 第二阶段：平台与可选记忆就绪后立即拉起 api；随后核对 api 与 web 就绪并持续检查任一进程早退。
+        spawn_service('api')
+        # API完成目录初始化后才监听；本机已观测57秒就绪，仅此启动阶段保留75秒预算，期间 bridge 与 web 已并行初始化。
         wait_health('http://127.0.0.1:' + str(ports['api']) + '/health', processes, 'api', private, timeout=75)
-        wait_health('http://127.0.0.1:' + str(ports['bridge']) + '/health', processes, 'bridge', private)
         wait_health('http://127.0.0.1:' + str(ports['web']), processes, 'web', private)
         # 第三阶段：核心服务端就绪后再拉起 worker，并完成开发身份检查。
         spawn_service('worker')

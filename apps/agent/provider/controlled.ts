@@ -39,6 +39,17 @@ function loadProviderStream(api: ModelConnection["api"]): Promise<ProviderStream
   }
   return pending;
 }
+
+// 供 Bridge 空闲预热当前配置对应的模型协议包；只触发懒加载缓存，不发起任何网络请求。
+export function warmProviderStream(rawProfile: string): Promise<void> {
+  const parsed = JSON.parse(rawProfile) as { configured_model?: { api?: unknown } };
+  const candidate = parsed?.configured_model?.api;
+  const api: ModelConnection["api"] =
+    candidate === "openai-completions" || candidate === "openai-responses" || candidate === "anthropic-messages"
+      ? candidate
+      : "openai-completions";
+  return loadProviderStream(api).then(() => undefined);
+}
 const dataToolNames = new Set<string>(
   contractSchema.$defs.DataToolInvocation.properties.tool_name.enum,
 );
