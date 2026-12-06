@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import {
   createAgentSession,
   ModelRuntime,
@@ -9,6 +8,7 @@ import {
 import {
   InMemoryModelsStore,
   getCurrentTools,
+  type Message,
   type TranscriptContext,
   type Tool,
   type AssistantMessage,
@@ -16,33 +16,30 @@ import {
 } from "@earendil-works/pi-ai";
 import type {
   RunEnvelope,
-  TaskInput,
-  DataToolOutcome,
-  ToolReceipt,
   AnswerPartReference,
   AssistantOutputBinding,
   EvidenceTaskRef,
   RenderedAnswerBinding,
 } from "../../../packages/contracts/generated/boundary.ts";
 import { RustTransport } from "../transport/client.ts";
-import { assistantOutputBinding, dataTools, UnregisteredToolCallError, type Preparation } from "../tools/data-tools.ts";
+import { assistantOutputBinding, dataTools, type Preparation } from "../tools/data-tools.ts";
 import { taskTool } from "../tools/update-analysis-task.ts";
-import {
-  guardedDeepSeekStream,
-  connectionFromEnvironment,
-} from "../provider/deepseek.ts";
-import { configuredModel } from "../provider/configured.ts";
-import { mockStream } from "../provider/mock.ts";
 import { selectedSkillResources } from "./skills.ts";
 import { resources } from "./resources.ts";
 import { workspaceContext, applyDeliveryContext } from "./workspace-context.ts";
 import { restoreCheckpoint, restoreAdoptedSteps, exportCheckpoint, RECOVERY_NOTICE } from "./checkpoint.ts";
-import { decodeContract } from "../../../packages/contracts/validate.ts";
 import { outputStream } from "./output-stream.ts";
 import { renderedStream } from "./render.ts";
 import { estimateFixedContextTokens, estimateRequestBytes } from "./request-size.ts";
 import { SAFE_MODEL_ERROR_CODES, classifyCompactionError, sessionCapacity, toolResponseCapacity } from "./capacity.ts";
 import { taskProjection } from "./task-projection.ts";
+import { setupDeliveryModel } from "./model-setup.ts";
+import {
+  recoverPendingToolCalls,
+  recoverResumedAnswers,
+  shortenSearchCursors,
+  type RenderedFinal,
+} from "./recovery.ts";
 import {
   type CapacityPlan,
   planForProfile,
@@ -72,25 +69,7 @@ export async function deliver(
   const frozen = run.answer_parts ?? [];
   const branch = manager.getBranch();
   if (run.resume_same_input && frozen.length) restoreAdoptedSteps(manager, branch, run.message_id, frozen);
-  // §4.2：已恢复Pi分支中旧结构化search回执的长游标只在模型投影中短化为rc1引用。
-  // 只按details.operation_id准确关联成功回执，只追加Pi原生context edit：原entry、持久回执与
-  // 原调用参数不变；原生压缩沿buildSessionProjection输入同一短引用。不扫正文、不改用户文字、
-  // 不重放原搜索；已经短化的游标和没有覆盖信息的旧回执直接跳过。
-  const editedTargets = new Set(branch.flatMap(entry => entry.type === 'context_edit' ? [entry.targetId] : []));
-  for (const entry of branch) {
-    if (entry.type !== 'message' || entry.message.role !== 'toolResult' || entry.message.isError
-      || entry.message.toolName !== 'search_knowledge' || editedTargets.has(entry.id)) continue;
-    const text = entry.message.content.find(part => part.type === 'text')?.text;
-    if (typeof text !== 'string') continue;
-    let data: {error?: unknown; memory_retrieval?: unknown; search_coverage?: {next?: unknown}};
-    try { data = JSON.parse(text); } catch { continue; }
-    const operationId = (entry.message.details as {operation_id?: unknown} | undefined)?.operation_id;
-    const next = data?.search_coverage?.next;
-    if (typeof operationId !== 'string' || data?.error !== undefined || data?.memory_retrieval === 'excluded_by_view'
-      || typeof next !== 'string' || !next || next.startsWith('rc1:')) continue;
-    manager.appendContextEdit(entry.id, {content: [{type: 'text', text: JSON.stringify(
-      {...data, search_coverage: {...data.search_coverage, next: 'rc1:' + operationId}})}]});
-  }
+  shortenSearchCursors(manager, branch);
   // 原输入恢复可从原生user条目或范围投影消息定位，不依赖压缩后的活动user仍可见。
   const roundStart = run.resume_same_input ? branch.findLastIndex(entry =>
     (entry.type === 'message' && entry.message.role === 'user'
@@ -118,15 +97,7 @@ export async function deliver(
   let messagePrepare: Preparation | undefined;
   let renderInvalid = false;
   // 已定稿的渲染正文：display为展示文本，sourceText为原Pi entry模板原文。
-  let renderedFinal: {
-    sdkId: string;
-    display: string;
-    sourceText: string;
-    taskRef?: EvidenceTaskRef;
-    sources: Preparation["sources"];
-    first: number;
-    recoveredBinding?: RenderedAnswerBinding;
-  } | undefined;
+  let renderedFinal: RenderedFinal | undefined;
   const output = outputStream((chunk_seq, text) => transport.post("/internal/outputs", "AppendOutput", {
     ...transport.binding(), chunk_seq, text,
   }));
@@ -273,68 +244,15 @@ export async function deliver(
     projection?.check(); capacity?.check();
     if (context) responseCapacity?.check(getCurrentTools(context.messages).length > 0);
   };
-  let model;
-  if (run.model_profile?.configured_model) {
-    model = await configuredModel(runtime,transport,run.model_profile,signal,checkContext);
-  } else if (run.model_profile) {
-    const connection = connectionFromEnvironment();
-    const catalog = runtime.getModel("deepseek", run.model_profile.model_id);
-    if (!catalog) throw new Error("provider_model_unavailable");
-    runtime.registerProvider("controlled_deepseek", {
-      api: "openai-completions",
-      apiKey: connection.apiKey,
-      baseUrl: connection.baseUrl,
-      streamSimple: guardedDeepSeekStream(
-        transport,
-        run.model_profile,
-        connection,
-        signal,
-        checkContext,
-      ),
-      models: [
-        {
-          ...catalog,
-          baseUrl: connection.baseUrl,
-          input: ["text"],
-          compat: { ...catalog.compat, supportsStrictMode: false },
-          maxTokens: run.model_profile.output_limit,
-          // 实际模型窗口保留；本地字节门槛通过Pi原生压缩衔接。
-          contextWindow:
-            run.model_profile.toolset === "data"
-              ? (run.model_profile.context_window ?? run.model_profile.input_limit)
-              : catalog.contextWindow,
-        },
-      ],
-    });
-    model = runtime.getModel("controlled_deepseek", run.model_profile.model_id);
-  } else {
-    const delayMs = Number(process.env.DATA_AGENT_MOCK_DELAY_MS ?? 0);
-    if (!Number.isInteger(delayMs) || delayMs < 0 || delayMs > 5000)
-      throw new Error("invalid mock delay");
-    runtime.registerProvider("local_mock", {
-      api: "openai-completions",
-      apiKey: "synthetic-local-unused",
-      baseUrl: "http://127.0.0.1",
-      streamSimple: mockStream(transport, delayMs, checkContext),
-      models: [
-        {
-          id: "task_demo",
-          name: "本地模拟模型",
-          api: "openai-completions",
-          reasoning: false,
-          input: ["text"],
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          contextWindow: 32000,
-          maxTokens: 2000,
-        },
-      ],
-    });
-    model = runtime.getModel("local_mock", "task_demo");
-  }
-  if (!model) throw new Error("mock model unavailable");
-  const history = convertToLlm(manager.buildSessionContext().messages).filter(message=>message.role!=="system");
-  const historyBytes = Buffer.byteLength(JSON.stringify(history.map(message=>({role:message.role, content:message.content}))));
-  const keepRecentTokens = history.length && historyBytes / history.length > 600 ? 2048 : 256;
+  const model = await setupDeliveryModel(runtime, transport, run, signal, checkContext);
+  let cachedHistory: Message[] | undefined;
+  const getHistory = (): Message[] => (cachedHistory ??= convertToLlm(messages).filter(message => message.role !== "system"));
+  const legacyKeepRecent = () => {
+    const history = getHistory();
+    const historyBytes = Buffer.byteLength(JSON.stringify(history.map(message => ({role: message.role, content: message.content}))));
+    return history.length && historyBytes / history.length > 600 ? 2048 : 256;
+  };
+  const keepRecentTokens = !capacityPlan && run.model_profile?.toolset === "data" ? legacyKeepRecent() : 4000;
   const settings = SettingsManager.inMemory({
     defaultTools: [],
     compaction: capacityPlan
@@ -346,7 +264,7 @@ export async function deliver(
       : {
           enabled: !!data,
           reserveTokens: 2048,
-          keepRecentTokens: run.model_profile?.toolset === "data" ? keepRecentTokens : 4000,
+          keepRecentTokens,
         },
     // 连续失败三次 = 首次请求 + 两次Pi原生重试；HTTP SDK层保持零重试。
     retry: { enabled: run.model_profile?.toolset === "data", maxRetries: 2, baseDelayMs: 500, maxAgentDelayMs: 2000 },
@@ -434,46 +352,8 @@ export async function deliver(
   try {
     onStage?.('tool_recovery');
     // 先建立当前Pi系统/工具与usage基准，再接回半轮；只执行原登记调用，不重新规划。
-    if (run.resume_same_input && last?.role === "assistant") {
-      for (const call of pendingCalls) {
-        let receipt: DataToolOutcome | ToolReceipt;
-        try {
-          if (data) receipt = await data.invokeRecorded(call.name, call.id, call.arguments, session.getContextUsage()?.tokens);
-          else {
-            let args: TaskInput;
-            try {
-              if (call.name !== "update_analysis_task") throw new Error("tool_not_allowed");
-              args = decodeContract<TaskInput>("TaskInput", call.arguments);
-            } catch { throw new UnregisteredToolCallError(); }
-            receipt = await tool.invokeRecorded(call.id, args);
-          }
-        } catch (error) {
-          if (!(error instanceof UnregisteredToolCallError)) throw error;
-          manager.appendMessage({role: "toolResult", toolCallId: call.id, toolName: call.name,
-            content: [{type: "text", text: JSON.stringify({error: "invalid_tool_arguments", message: "工具名或参数不符合当前契约；本次调用未执行，请使用允许的工具和完整参数修正。"})}],
-            isError: true, timestamp: Date.now()});
-          continue;
-        }
-        // 恢复入口自行校验冻结的read参数（跨进程不可信输入）；格式化逻辑只收生成类型。
-        let formatArguments: unknown = call.arguments;
-        if (data && call.name === "read") {
-          try {
-            formatArguments = decodeContract("SkillReadInput", call.arguments);
-          } catch (error) {
-            manager.appendMessage({role: "toolResult", toolCallId: call.id, toolName: call.name,
-              content: [{type: "text", text: error instanceof Error ? error.message : "skill_read_failed"}],
-              isError: true, timestamp: Date.now()});
-            continue;
-          }
-        }
-        const formatted = data && "data" in receipt
-          ? await data.formatResult(call.name, formatArguments, receipt, signal)
-          : {content: [{type: "text" as const, text: JSON.stringify(receipt)}], details: receipt, isError: false};
-        responseCapacity?.accept(formatted, call.id);
-        manager.appendMessage({role: "toolResult", toolCallId: call.id, toolName: call.name,
-          content: formatted.content, details: formatted.details ? JSON.parse(JSON.stringify(formatted.details)) : undefined,
-          isError: formatted.isError, timestamp: Date.now()});
-      }
+    if (run.resume_same_input && last?.role === "assistant" && pendingCalls.length) {
+      await recoverPendingToolCalls({ pendingCalls, manager, session, data, tool, responseCapacity, signal });
     }
     onStage?.('context_refresh');
     await projection?.apply();
@@ -481,72 +361,12 @@ export async function deliver(
     // 仅从宿主确认leaf的当前有效投影接回答案；waiting快照本身不能证明Pi已完成调查。
     let recoveredControlReady = false;
     if (run.resume_same_input && previousEntryIds && !pendingCalls.length) {
-      const current = manager.buildSessionProjection().entries.filter(entry => !previousEntryIds.has(entry.sourceEntry.id));
-      const assistant = current.findLast(entry => entry.messages.some(message => message.role === "assistant"));
-      const message = assistant?.messages.find(message => message.role === "assistant");
-      if (message?.role === "assistant" && message.stopReason === "stop"
-        && !message.content.some(part => part.type === "toolCall")) {
-        const saved = branch.findLast(entry => entry.type === "custom" && entry.customType === "data_agent_output_binding"
-          && (entry.data as {message_id?: string; recovery_chain_id?: string; output_binding?: AssistantOutputBinding} | undefined)?.message_id === run.message_id
-          && (entry.data as {recovery_chain_id?: string}).recovery_chain_id === run.recovery_chain_id
-          && (entry.data as {output_binding?: AssistantOutputBinding}).output_binding?.entry_id === assistant?.sourceEntry.id);
-        if (saved?.type === "custom") {
-          const location = saved.data as {task_ref?: unknown; output_binding: unknown};
-          const binding = decodeContract<AssistantOutputBinding>("AssistantOutputBinding", location.output_binding);
-          const text = message.content.filter(part => part.type === "text").map(part => part.text).join("");
-          if (createHash("sha256").update(text, "utf8").digest("hex") === binding.text_sha256) {
-            completedAssistant = message;
-            completedTask = location.task_ref === undefined ? undefined
-              : decodeContract<EvidenceTaskRef>("EvidenceTaskRef", location.task_ref);
-            completedBinding = binding;
-          }
-        }
-        // 完整渲染候选：接原binding和其指定的prepare回执完成提交，不重叫模型、不用最近一份prepare。
-        const savedRendered = branch.findLast(entry => entry.type === "custom" && entry.customType === "data_agent_output_binding"
-          && (entry.data as {message_id?: string; recovery_chain_id?: string} | undefined)?.message_id === run.message_id
-          && (entry.data as {recovery_chain_id?: string}).recovery_chain_id === run.recovery_chain_id
-          && (entry.data as {rendered_binding?: {assistant?: {entry_id?: string}}}).rendered_binding?.assistant?.entry_id === assistant?.sourceEntry.id);
-        if (data && savedRendered?.type === "custom" && assistant?.sourceEntry.type === "message"
-          && assistant.sourceEntry.message.role === "assistant") {
-          const location = savedRendered.data as {task_ref?: unknown; rendered_binding: unknown; display?: unknown};
-          const binding = decodeContract<RenderedAnswerBinding>("RenderedAnswerBinding", location.rendered_binding);
-          // 恢复只看原entry的source_text/hash；applyDeliveryContext的展示投影不是原始正文。
-          const sourceText = assistant.sourceEntry.message.content.filter(part => part.type === "text").map(part => part.text).join("");
-          if (typeof location.display === "string" && binding.source_text === sourceText
-            && createHash("sha256").update(sourceText, "utf8").digest("hex") === binding.assistant.text_sha256) {
-            const prepareTool = branch.flatMap(entry => entry.type === "message" && entry.message.role === "assistant"
-              ? entry.message.content.filter(part => part.type === "toolCall") : []).find(call => call.id === binding.prepared_sdk_tool_call_id);
-            const prepareResult = prepareTool && branch.flatMap(entry => entry.type === "message" && entry.message.role === "toolResult"
-              ? [entry.message] : []).findLast(result => result.toolCallId === prepareTool.id);
-            const restored = prepareResult?.role === "toolResult" && !prepareResult.isError && prepareResult.details
-              ? data.restorePreparation(decodeContract<DataToolOutcome>("DataToolOutcome", prepareResult.details), binding.prepared_sdk_tool_call_id)
-              : undefined;
-            completedAssistant = message;
-            completedTask = location.task_ref === undefined ? undefined
-              : decodeContract<EvidenceTaskRef>("EvidenceTaskRef", location.task_ref);
-            renderedFinal = {sdkId: binding.prepared_sdk_tool_call_id, display: location.display, sourceText,
-              taskRef: completedTask, sources: restored?.sources ?? [], first: Number(binding.first_chunk_seq),
-              recoveredBinding: binding};
-          }
-        }
-        recoveredControlReady = message.content.filter(part => part.type === "text").map(part => part.text).join("") === workspace?.control()?.text;
-      }
-      const lastTool = current.flatMap(entry => entry.messages).findLast(message => message.role === "toolResult");
-      // 后续工具/错误使原候选失效；只恢复最后已消费的成功答案，pending调用仍走上面的原操作接回。
-      if (data && lastTool?.role === "toolResult" && !lastTool.isError && lastTool.toolName === "present_analysis_answer"
-        && (!message || (message.role === "assistant" && !["error", "aborted", "length"].includes(message.stopReason)))) {
-        const call = branch.flatMap(entry => entry.type === "message" && entry.message.role === "assistant"
-          ? entry.message.content.filter(part => part.type === "toolCall") : []).findLast(call => call.id === lastTool.toolCallId);
-        if (call && lastTool.details) await data.restoreAnswer(call.id, call.arguments,
-          decodeContract<DataToolOutcome>("DataToolOutcome", lastTool.details));
-      }
-      // 尚无完整正文时接回原已登记成功的prepare；普通读取/保存不清准备表，有效性由任务/条件核验承担。
-      if (data && !renderedFinal) {
-        const prepareTool = current.flatMap(entry => entry.messages).findLast(tool =>
-          tool.role === "toolResult" && !tool.isError && tool.toolName === "prepare_analysis_answer");
-        if (prepareTool?.role === "toolResult" && prepareTool.details)
-          data.restorePreparation(decodeContract<DataToolOutcome>("DataToolOutcome", prepareTool.details), prepareTool.toolCallId);
-      }
+      const resumed = await recoverResumedAnswers({ run, manager, branch, previousEntryIds, data, workspace });
+      if (resumed.completedAssistant) completedAssistant = resumed.completedAssistant;
+      if (resumed.completedTask) completedTask = resumed.completedTask;
+      if (resumed.completedBinding) completedBinding = resumed.completedBinding;
+      if (resumed.renderedFinal) renderedFinal = resumed.renderedFinal;
+      recoveredControlReady = resumed.recoveredControlReady;
     }
     const resumedDelivery = selectDelivery();
     const recoveredReady = run.resume_same_input && (Boolean(resumedDelivery?.grounded)
@@ -555,6 +375,7 @@ export async function deliver(
       || (recoveredControlReady && Boolean(resumedDelivery?.control)) || (!needsResultAnswer() && allTasksFrozen()));
     if (!recoveredReady) {
     if (data && run.model_profile?.toolset === "data") {
+      const history = getHistory();
       const payloadLimit = run.model_profile.payload_bytes_limit ?? 65536;
       let legacyKeepRecentTokens: number | undefined;
       if (capacityPlan) {

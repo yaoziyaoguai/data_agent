@@ -2,8 +2,10 @@ import { BlockList, isIP } from 'node:net';
 
 const started = performance.now();
 console.log('startup service=bridge stage=imports_started');
-const { createDeliveryServer } = await import('./transport/server.ts');
-const { deliver } = await import('./session/deliver.ts');
+const [{ createDeliveryServer }, { deliver }] = await Promise.all([
+  import('./transport/server.ts'),
+  import('./session/deliver.ts'),
+]);
 console.log('startup service=bridge stage=imports_ready elapsed_ms=' + Math.round(performance.now()-started));
 
 const token = process.env.DATA_AGENT_INTERNAL_TOKEN;

@@ -61,12 +61,15 @@ export function sessionCapacity(
   };
 }
 
+const READ_TOOL_NAMES = new Set(['search_knowledge', 'read_knowledge', 'read_source']);
+
 // 只分配本次助手工具组的正文空间；实际压缩和模型重试仍由Pi的请求边界执行。
 export function toolResponseCapacity(
   profile: ModelProfile | null | undefined,
   manager: SessionManager,
   fixed: () => {systemPrompt: string; tools: Tool[]; references: string[]; usageTokens?: number | null},
 ) {
+  const cachedPlan = profile ? planForProfile(profile) : null;
   let projected: ContextWithSystemEvent['messages'] | undefined;
   let batch: AssistantMessage | undefined;
   let allocations = new Map<string, ResponseBudget>();
@@ -110,18 +113,18 @@ export function toolResponseCapacity(
       accepted.clear();
       claimed.clear();
       nonReads.clear();
-      const fixedContext = fixed();
-      const messages = projected ?? manager.buildSessionProjection().messages;
       const allCalls = message.content.filter(part => part.type === 'toolCall');
+      if (!allCalls.some(call => READ_TOOL_NAMES.has(call.name))) return;
+      const messages = projected ?? manager.buildSessionProjection().messages;
       const assistantIndex = messages.findLastIndex(item => item.role === 'assistant' && item.content.some(part =>
         part.type === 'toolCall' && allCalls.some(call => call.id === part.id)));
       const completed = new Set(messages.slice(assistantIndex + 1).filter(item => item.role === 'toolResult').map(item => item.toolCallId));
       const calls = allCalls.filter(call => !completed.has(call.id));
-      const reads = calls.filter(call => ['search_knowledge', 'read_knowledge', 'read_source'].includes(call.name));
+      const reads = calls.filter(call => READ_TOOL_NAMES.has(call.name));
       if (!reads.length) return;
-      const plan = profile ? planForProfile(profile) : null;
-      if (typeof plan === 'string') throw new Error('provider_configuration_invalid');
-      const inputLimit = plan ? plan.trigger : (profile?.input_limit ?? 65536);
+      const fixedContext = fixed();
+      if (typeof cachedPlan === 'string') throw new Error('provider_configuration_invalid');
+      const inputLimit = cachedPlan ? cachedPlan.trigger : (profile?.input_limit ?? 65536);
       const snapshot = convertToLlm(assistantIndex < 0 ? [...messages, message] : messages).map(item => {
         // details、usage和时间戳不发给模型；正文只按content计一次。
         if (item.role === 'system') return {role: item.role, content: item.content, sections: item.sections,
