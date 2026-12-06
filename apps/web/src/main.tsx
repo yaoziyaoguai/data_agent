@@ -1,13 +1,14 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { Workbench } from "./features/workbench/Workbench.tsx";
 import type { FeedScrollMemory } from "./features/workbench/ConversationFeed.tsx";
-import { adoptNewConversationDraft, conversationStorageKey, readPendingSubmission } from "./features/workbench/conversation-storage.ts";
+import type { WorkbenchProps } from "./features/workbench/Workbench.tsx";
+import type { KnowledgePage as KnowledgePageComponent } from "./features/knowledge/KnowledgePage.tsx";
+import type { AssetsPage as AssetsPageComponent } from "./features/assets/AssetsPage.tsx";
+import type { ModelConfigurationPage as ModelConfigurationPageComponent } from "./features/models/ModelConfigurationPage.tsx";
 import { api } from "./shared/api.ts";
+import { createPreloadableComponent } from "./shared/lazy-component.ts";
+import { preloadMarkdownRenderer } from "./shared/MarkdownContent.tsx";
 import "./style.css";
-import { KnowledgePage } from "./features/knowledge/KnowledgePage.tsx";
-import { ModelConfigurationPage } from "./features/models/ModelConfigurationPage.tsx";
-import { AssetsPage } from "./features/assets/AssetsPage.tsx";
 import { WorkspaceShell, type View } from "./shared/WorkspaceShell.tsx";
 import { WorkspaceRoleProvider, useWorkspaceRoleState } from "./shared/WorkspaceRole.tsx";
 import { UnsavedChangesProvider, useNavigationGuard } from "./shared/UnsavedChanges.tsx";
@@ -21,6 +22,66 @@ type SavedWorkbenchContext = {
   title: string;
   scroll: FeedScrollMemory | null;
 };
+
+type KnowledgePageProps = ComponentProps<typeof KnowledgePageComponent>;
+type AssetsPageProps = ComponentProps<typeof AssetsPageComponent>;
+type ModelConfigurationPageProps = Record<string, never>;
+
+const workbenchLoader = createPreloadableComponent<WorkbenchProps>(() =>
+  import("./features/workbench/Workbench.tsx").then(module => module.Workbench),
+);
+const knowledgePageLoader = createPreloadableComponent<KnowledgePageProps>(() =>
+  import("./features/knowledge/KnowledgePage.tsx").then(module => module.KnowledgePage),
+);
+const assetsPageLoader = createPreloadableComponent<AssetsPageProps>(() =>
+  import("./features/assets/AssetsPage.tsx").then(module => module.AssetsPage),
+);
+const modelConfigurationPageLoader = createPreloadableComponent<ModelConfigurationPageProps>(() =>
+  import("./features/models/ModelConfigurationPage.tsx").then(module => module.ModelConfigurationPage),
+);
+
+function WorkbenchSlot({ fallback, ...props }: WorkbenchProps & { fallback: ReactNode }) {
+  const Component = workbenchLoader.useComponent();
+  return <Suspense fallback={fallback}><Component {...props} /></Suspense>;
+}
+
+function KnowledgePageSlot(props: KnowledgePageProps) {
+  const Component = knowledgePageLoader.useComponent();
+  return <Suspense fallback={<div className="session-loading" role="status" aria-live="polite">正在载入…</div>}><Component {...props} /></Suspense>;
+}
+
+function AssetsPageSlot(props: AssetsPageProps) {
+  const Component = assetsPageLoader.useComponent();
+  return <Suspense fallback={<div className="session-loading" role="status" aria-live="polite">正在载入…</div>}><Component {...props} /></Suspense>;
+}
+
+function ModelConfigurationPageSlot() {
+  const Component = modelConfigurationPageLoader.useComponent();
+  return <Suspense fallback={<div className="session-loading" role="status" aria-live="polite">正在载入…</div>}><Component /></Suspense>;
+}
+
+function hasStoredConversation(): boolean {
+  for (let i = 0; i < localStorage.length; i++) {
+    const key = localStorage.key(i);
+    if (key && key.startsWith("data-agent.conversation.") && localStorage.getItem(key)) return true;
+  }
+  return false;
+}
+
+export function prefetchView(destination: View) {
+  if (destination === "workbench") {
+    void workbenchLoader.preload();
+    if (hasStoredConversation()) void preloadMarkdownRenderer();
+  } else if (destination === "knowledge") {
+    void knowledgePageLoader.preload();
+    void preloadMarkdownRenderer();
+  } else if (destination === "assets") {
+    void assetsPageLoader.preload();
+    void preloadMarkdownRenderer();
+  } else if (destination === "models") {
+    void modelConfigurationPageLoader.preload();
+  }
+}
 
 function App() {
   const { location, navigate: changeLocation } = useWorkspaceLocation();
@@ -74,7 +135,7 @@ function App() {
     }
   }, []);
 
-  const locate = (patch: Partial<WorkspaceLocation>, replace?: boolean, returningFromShortcut = false) => {
+  const locate = useCallback((patch: Partial<WorkspaceLocation>, replace?: boolean, returningFromShortcut = false) => {
     const leavingWorkbench = view === "workbench" && Boolean(patch.view && patch.view !== "workbench");
     const snapshotScroll = leavingWorkbench
       ? {
@@ -102,10 +163,12 @@ function App() {
       }
     }
     return changed;
-  };
+  }, [changeLocation, space, user, view]);
 
   useEffect(() => {
     let active = true;
+    // 与会话恢复并行预热当前目标视图分包，避免鉴权完成后再串行等待首屏脚本下载。
+    prefetchView(view);
     void api("Identity", "/session")
       .then((result) => {
         if (!active) return;
@@ -121,7 +184,7 @@ function App() {
     return () => { active = false; };
   }, []);
 
-  const logout = () => {
+  const logout = useCallback(() => {
     void api("LogoutReceipt", "/session", "DELETE")
       .then(() => {
         workbenchMemory.current = null;
@@ -132,10 +195,13 @@ function App() {
         locate({ view: "workbench", object: null });
       })
       .catch((e) => setError(e.message));
-  };
+  }, [locate]);
 
   const selectSkillForCurrentConversation = useCallback(async (asset: Asset, navigateBack = false) => {
     if (!user) return "";
+    const { adoptNewConversationDraft, conversationStorageKey, readPendingSubmission } = await import(
+      "./features/workbench/conversation-storage.ts"
+    );
     let cid = localStorage.getItem(conversationStorageKey(space, user));
     if (!cid) {
       if (readPendingSubmission(space, user)?.origin_conversation_id === null) {
@@ -156,63 +222,75 @@ function App() {
     });
     if (navigateBack) locate({ view: "workbench" });
     return cid;
-  }, [space, user, view]);
+  }, [locate, space, user]);
 
-  const navigate = (destination: View) => {
+  const navigate = useCallback((destination: View) => {
     locate({ view: destination, ...(destination === "assets" ? { assetsTab: "memory" } : {}) });
-  };
+  }, [locate]);
+
+  const guardedLogout = useCallback(() => guard(logout), [guard, logout]);
+  const handleSelectSkillInWorkbench = useCallback((asset: Asset) => selectSkillForCurrentConversation(asset, false), [selectSkillForCurrentConversation]);
+  const handleManageSkills = useCallback(() => locate({ view: "assets", assetsTab: "skill" }), [locate]);
+  const handleMaintainEvidence = useCallback((id: string) => locate({ view: "knowledge", object: id, tab: "概览" }), [locate]);
+
+  const checkingFallback = (
+    <div className="workspace session-checking">
+      <aside className="sidebar"><span className="brand">◈ <strong>Data Agent</strong></span></aside>
+      <main id="main-content" tabIndex={-1}>
+        <header className="workspace-header"><div className="workspace-breadcrumb"><span className="breadcrumb-section">工作台</span></div></header>
+        <div className="session-loading" role="status" aria-live="polite">正在恢复工作台会话…</div>
+      </main>
+    </div>
+  );
 
   if (sessionState === "checking") {
-    return (
-      <div className="workspace session-checking">
-        <aside className="sidebar"><span className="brand">◈ <strong>Data Agent</strong></span></aside>
-        <main id="main-content" tabIndex={-1}>
-          <header className="workspace-header"><div className="workspace-breadcrumb"><span className="breadcrumb-section">工作台</span></div></header>
-          <div className="session-loading" role="status" aria-live="polite">正在恢复工作台会话…</div>
-        </main>
-      </div>
-    );
+    return checkingFallback;
   }
 
   if (user && sessionState === "authenticated") {
     const saved = workbenchMemory.current?.space === space && workbenchMemory.current.user === user ? workbenchMemory.current : null;
-    if (view === "workbench")
+    if (view === "workbench") {
+      const workbenchProps: WorkbenchProps = {
+        user,
+        space,
+        modelLabel,
+        onLogout: guardedLogout,
+        onView: navigate,
+        onPrefetchView: prefetchView,
+        onSelectSkill: handleSelectSkillInWorkbench,
+        onManageSkills: handleManageSkills,
+        onMaintainEvidence: handleMaintainEvidence,
+        spaceName,
+        savedContext: saved,
+        onContextChange: rememberWorkbenchContext,
+        onScrollChange: recordScroll,
+        onFocusSelectorChange: recordFocusSelector,
+        onReturnFocusConsumed: consumeReturnFocus,
+      };
       return (
         <WorkspaceRoleProvider value={roleState}>
-          <Workbench
-            key={JSON.stringify([space, user])}
-            user={user}
-            space={space}
-            modelLabel={modelLabel}
-            onLogout={() => guard(logout)}
-            onView={navigate}
-            onSelectSkill={asset => selectSkillForCurrentConversation(asset, false)}
-            onManageSkills={() => locate({ view: "assets", assetsTab: "skill" })}
-            onMaintainEvidence={id => locate({ view: "knowledge", object: id, tab: "概览" })}
-            spaceName={spaceName}
-            savedContext={saved}
-            onContextChange={rememberWorkbenchContext}
-            onScrollChange={recordScroll}
-            onFocusSelectorChange={recordFocusSelector}
-            onReturnFocusConsumed={consumeReturnFocus}
-          />
+          <WorkbenchSlot key={JSON.stringify([space, user])} fallback={checkingFallback} {...workbenchProps} />
         </WorkspaceRoleProvider>
       );
+    }
     return (
       <WorkspaceRoleProvider value={roleState}>
         <WorkspaceShell
           user={user}
           modelLabel={modelLabel}
-          onLogout={() => guard(logout)}
+          onLogout={guardedLogout}
           view={view}
           onView={navigate}
+          onPrefetchView={prefetchView}
           spaceName={spaceName}
           onReturn={returnToAnalysis ? () => locate({ view: "workbench" }, false, true) : undefined}
         >
-          {view === "models" ? <ModelConfigurationPage key={JSON.stringify([space, user])}/> : view === "knowledge" ? (
-            <KnowledgePage user={user} initialObject={object} initialTab={location.tab} initialScope={location.scope} onLocation={(patch, replace) => locate(patch, replace)} />
+          {view === "models" ? (
+            <ModelConfigurationPageSlot key={JSON.stringify([space, user])} />
+          ) : view === "knowledge" ? (
+            <KnowledgePageSlot user={user} initialObject={object} initialTab={location.tab} initialScope={location.scope} onLocation={(patch: Partial<WorkspaceLocation>, replace?: boolean) => locate(patch, replace)} />
           ) : (
-            <AssetsPage user={user} initialTab={assetsEntry} onTab={assetsTab => locate({ assetsTab })} onUseSkill={asset => selectSkillForCurrentConversation(asset, true).then(() => {})} />
+            <AssetsPageSlot user={user} initialTab={assetsEntry} onTab={(assetsTab: "memory" | "skill" | "shared") => locate({ assetsTab })} onUseSkill={(asset: Asset) => selectSkillForCurrentConversation(asset, true).then(() => {})} />
           )}
         </WorkspaceShell>
       </WorkspaceRoleProvider>
@@ -232,6 +310,8 @@ function App() {
           onSubmit={async (e) => {
             e.preventDefault();
             setError("");
+            // 登录请求发出时同步预加载目标视图，消除登录成功后的二次脚本等待。
+            prefetchView(view);
             try {
               const result = await api(
                 "SessionReceipt",

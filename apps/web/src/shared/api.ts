@@ -1,6 +1,20 @@
 /// <reference types="vite/client" />
-import { decodeContract } from "../../../../packages/contracts/validate.ts";
 import type { ContractTypes } from "../../../../packages/contracts/generated/names.ts";
+
+type ContractValidatorModule = typeof import("../../../../packages/contracts/validate.ts");
+let validatorModulePromise: Promise<ContractValidatorModule> | null = null;
+
+// 与首个接口请求并行加载校验器与裁剪后的契约定义，避免阻塞入口首屏解析，同时不弱化任何运行时校验。
+export function preloadContractValidator(): Promise<ContractValidatorModule> {
+  if (!validatorModulePromise) {
+    validatorModulePromise = import("../../../../packages/contracts/validate.ts").catch(error => {
+      validatorModulePromise = null;
+      throw error;
+    });
+  }
+  return validatorModulePromise;
+}
+
 export class ApiError extends Error {
   readonly code: string;
   readonly serverMessage: string;
@@ -15,6 +29,7 @@ export class ApiError extends Error {
     this.retryable = value.retryable;
   }
 }
+
 export async function api<N extends keyof ContractTypes>(
   schema: N,
   path: string,
@@ -23,6 +38,7 @@ export async function api<N extends keyof ContractTypes>(
   token?: string,
   signal?: AbortSignal,
 ): Promise<ContractTypes[N]> {
+  const validatorPromise = preloadContractValidator();
   const response = await fetch("/api" + path, {
     method,
     credentials: "same-origin",
@@ -33,7 +49,7 @@ export async function api<N extends keyof ContractTypes>(
     },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  const text = await response.text();
+  const [text, { decodeContract }] = await Promise.all([response.text(), validatorPromise]);
   let value: unknown = null;
   if (text) {
     try {

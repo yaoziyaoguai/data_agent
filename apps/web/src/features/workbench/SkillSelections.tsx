@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import type { ConversationSkillSelection, ConversationSkillSelections, SkillSelectionRemoval } from '../../../../../packages/contracts/generated/boundary.ts';
 import { api } from '../../shared/api.ts';
 
@@ -6,7 +6,7 @@ const labels: Record<ConversationSkillSelection['availability'], string> = {
   available: '已选用', version_changed: '方法有更新，请重新选用', disabled: '已停用',
   dependency_unavailable: '依赖资料已失效或无权读取', unavailable: '已删除或不可访问',
 };
-export function SkillSelections({cid, onManage, selectionRevision = 0, runRevision = ''}: {cid: string; onManage: () => void; selectionRevision?: number; runRevision?: string}) {
+export const SkillSelections = memo(function SkillSelections({cid, onManage, selectionRevision = 0, runRevision = ''}: {cid: string; onManage: () => void; selectionRevision?: number; runRevision?: string}) {
   const [items, setItems] = useState<ConversationSkillSelection[]>([]);
   const [next, setNext] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -125,4 +125,4 @@ export function SkillSelections({cid, onManage, selectionRevision = 0, runRevisi
     </div>)}
     {next && !error && <button onClick={() => { pages.current++; reload.current(); }}>加载更多已选方法</button>}
   </section>;
-}
+});

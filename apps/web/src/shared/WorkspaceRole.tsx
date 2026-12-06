@@ -20,40 +20,74 @@ const roles = {
 type RoleState = {
   role: SemanticAccess["highest_role"] | null;
   failed: boolean;
+  canManageModels: boolean | null;
 };
 
 const RoleContext = createContext<RoleState | null>(null);
 
 export function useWorkspaceRoleState(user: string): RoleState {
-  const [state, setState] = useState<{ user: string; role: SemanticAccess["highest_role"] | null; failed: boolean }>({
+  const [state, setState] = useState<{
+    user: string;
+    role: SemanticAccess["highest_role"] | null;
+    failed: boolean;
+    canManageModels: boolean | null;
+  }>({
     user,
     role: null,
     failed: false,
+    canManageModels: null,
   });
   useEffect(() => {
     if (!user) {
-      setState({ user: "", role: null, failed: false });
+      setState({ user: "", role: null, failed: false, canManageModels: null });
       return;
     }
     let active = true;
-    let request = 0;
-    setState({ user, role: null, failed: false });
-    const refresh = async () => {
+    let roleRequest = 0;
+    let modelAccessRequest = 0;
+    setState({ user, role: null, failed: false, canManageModels: null });
+    const refreshRole = async () => {
       if (document.hidden) return;
-      const current = ++request;
+      const current = ++roleRequest;
       try {
         const access = await api("SemanticAccess", "/semantic-access");
-        if (active && current === request) {
-          setState({ user, role: access.highest_role, failed: false });
+        if (active && current === roleRequest) {
+          setState(previous => previous.user === user
+            ? { ...previous, role: access.highest_role, failed: false }
+            : { user, role: access.highest_role, failed: false, canManageModels: null });
         }
       } catch {
-        if (active && current === request) {
-          setState({ user, role: null, failed: true });
+        if (active && current === roleRequest) {
+          setState(previous => previous.user === user
+            ? { ...previous, role: null, failed: true }
+            : { user, role: null, failed: true, canManageModels: null });
         }
       }
     };
-    // 角色随登录态与权限信号变化：进入、回到页面或收到语义权限变更事件时读取，不做定时轮询。
-    void refresh();
+    const refreshModelAccess = async () => {
+      if (document.hidden) return;
+      const current = ++modelAccessRequest;
+      try {
+        const access = await api("ModelConfigurationAccess", "/model-configuration/access");
+        if (active && current === modelAccessRequest) {
+          setState(previous => previous.user === user
+            ? { ...previous, canManageModels: access.can_manage_models }
+            : { user, role: null, failed: false, canManageModels: access.can_manage_models });
+        }
+      } catch {
+        if (active && current === modelAccessRequest) {
+          setState(previous => previous.user === user
+            ? { ...previous, canManageModels: null }
+            : { user, role: null, failed: false, canManageModels: null });
+        }
+      }
+    };
+    // 角色与模型配置入口权限并发刷新且互不阻塞；进入、回到页面或收到权限信号时核对，不做定时轮询。
+    const refresh = () => {
+      void refreshRole();
+      void refreshModelAccess();
+    };
+    refresh();
     window.addEventListener("focus", refresh);
     document.addEventListener("visibilitychange", refresh);
     window.addEventListener("workspace-role-refresh", refresh);
@@ -64,7 +98,9 @@ export function useWorkspaceRoleState(user: string): RoleState {
       window.removeEventListener("workspace-role-refresh", refresh);
     };
   }, [user]);
-  return state.user === user ? { role: state.role, failed: state.failed } : { role: null, failed: false };
+  return state.user === user
+    ? { role: state.role, failed: state.failed, canManageModels: state.canManageModels }
+    : { role: null, failed: false, canManageModels: null };
 }
 
 export function useProvidedWorkspaceRole(user: string): RoleState {

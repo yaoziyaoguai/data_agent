@@ -45,7 +45,8 @@
     min-height: 0;
   }
 
-  .workbench-dock {
+  /* 提高特异性避免按需加载的 analysis-report.css 晚于本文件注入时覆盖停靠面板的 width: 100%。 */
+  .modal.workbench-dock {
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -65,7 +66,29 @@
     animation: none;
   }
 
-  .workbench-dock > .modal-body {
+  .modal.workbench-dock > .modal-body {
     flex: 1;
+  }
+}
+
+.report-notice {
+  padding: 8px 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  color: #52657d;
+  font-size: 12px;
+}
+
+.report-notice button {
+  border: 0;
+  background: transparent;
+  padding: 6px 0;
+}
+
+@media (max-width: 700px) {
+  .report-notice button {
+    min-height: 44px;
   }
 }

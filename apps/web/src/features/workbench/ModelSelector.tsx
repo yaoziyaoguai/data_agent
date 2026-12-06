@@ -1,9 +1,9 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import { Modal } from "../../shared/Modal.tsx";
 import { Icon } from "../../shared/Icon.tsx";
 import type { ModelOption, ModelSelection } from "../../../../../packages/contracts/generated/boundary.ts";
 
-export function ModelSelector({ models, selection, disabled, onChange }: {
+export const ModelSelector = memo(function ModelSelector({ models, selection, disabled, onChange }: {
   models: ModelOption[];
   selection: ModelSelection | null;
   disabled: boolean;
@@ -33,4 +33,4 @@ export function ModelSelector({ models, selection, disabled, onChange }: {
     <button className="model-info" type="button" aria-label="模型设置说明" onClick={() => setShowInfo(true)}><Icon name="info"/></button>
     {showInfo && <Modal title="模型与思考强度" onClose={() => setShowInfo(false)}><p>从下一条发送的消息开始使用。已经开始的生成和后台查询继续使用原来的设置。</p><p>较高的思考强度通常需要更多等待时间和用量。这里只展示当前模型支持的档位。</p></Modal>}
   </div>;
-}
+});
