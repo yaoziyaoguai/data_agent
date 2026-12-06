@@ -774,5 +774,10 @@ pub async fn semantic_snapshot_in_tx(
     )
 }
 
+mod tx_cache;
+pub use tx_cache::{
+    TableBindingTxCache, read_current_bindings_cached_in_tx, validate_current_bindings_cached_in_tx,
+};
+
 #[cfg(test)]
 mod tests;

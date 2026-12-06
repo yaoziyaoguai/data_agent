@@ -157,23 +157,27 @@ pub async fn process_index(pool: &MySqlPool) -> Result<bool> {
         }
     }
     let mut valid = Vec::new();
-    for job in &jobs {
-        retrieval::index_in_tx(&mut tx, &ctx.space_id, &job["object"]).await?;
-        if job["object"]["state"] == "enabled" {
-            match assert_source_in_tx(&mut tx, &ctx, &job["object"]).await {
-                Ok(()) => {}
-                Err(error)
-                    if matches!(
-                        error.code,
-                        "not_available" | "stale_source" | "stale_knowledge"
-                    ) =>
-                {
-                    continue;
+    let batch_objects: Vec<&Value> = jobs.iter().map(|job| &job["object"]).collect();
+    retrieval::index_batch_in_tx(&mut tx, &ctx.space_id, &batch_objects).await?;
+    // 只有向量模式才会消费 valid 列表发 Embedding；纯词法模式无需对每条对象再跑依赖游走。
+    if vector {
+        for job in &jobs {
+            if job["object"]["state"] == "enabled" {
+                match assert_source_in_tx(&mut tx, &ctx, &job["object"]).await {
+                    Ok(()) => {}
+                    Err(error)
+                        if matches!(
+                            error.code,
+                            "not_available" | "stale_source" | "stale_knowledge"
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(error),
                 }
-                Err(error) => return Err(error),
             }
+            valid.push(job["object"].clone());
         }
-        valid.push(job["object"].clone());
     }
     tx.commit().await?;
     let mut source_error: Option<String> = None;
@@ -213,26 +217,30 @@ pub async fn process_index(pool: &MySqlPool) -> Result<bool> {
         None
     };
     let mut tx = AppTx::begin(pool).await?;
-    for job in &jobs {
-        let (receipt, error) = match &applied {
-            Some(Ok(reports)) => {
-                let receipt = reports
-                    .iter()
-                    .find(|v| v["id"] == job["object_id"] && v["version"] == job["job_version"]);
-                (
-                    receipt,
-                    if receipt.is_none() {
-                        Some("stale_knowledge")
-                    } else {
-                        None
-                    },
-                )
-            }
-            Some(Err(error)) => (None, Some(error.code)),
-            None if vector => (None, Some("stale_knowledge")),
-            None => (None, None),
-        };
-        knowledge::finish_index_in_tx(&mut tx, job, receipt, error).await?;
+    if !vector && applied.is_none() {
+        knowledge::finish_lexical_index_batch_in_tx(&mut tx, &jobs).await?;
+    } else {
+        for job in &jobs {
+            let (receipt, error) = match &applied {
+                Some(Ok(reports)) => {
+                    let receipt = reports.iter().find(|v| {
+                        v["id"] == job["object_id"] && v["version"] == job["job_version"]
+                    });
+                    (
+                        receipt,
+                        if receipt.is_none() {
+                            Some("stale_knowledge")
+                        } else {
+                            None
+                        },
+                    )
+                }
+                Some(Err(error)) => (None, Some(error.code)),
+                None if vector => (None, Some("stale_knowledge")),
+                None => (None, None),
+            };
+            knowledge::finish_index_in_tx(&mut tx, job, receipt, error).await?;
+        }
     }
     if let Some((job, _, _)) = &indexed_source {
         let receipt = if source_superseded_midway {

@@ -322,8 +322,10 @@ async fn drive_stage(
                 reads.sequence = rank.sequence.clone();
                 evaluated.extend(ordered.iter().map(|candidate| format!("k:{}", retrieval::knowledge_record(candidate))));
                 evaluated.extend(rank.sequence.iter().map(|(_, key)| key.clone()));
+                let mut semantic_tx_cache = SemanticTxCache::default();
                 let mut selected = 0usize;
-                for (_, key) in &rank.sequence {
+                let mut seq_idx = 0usize;
+                while seq_idx < rank.sequence.len() {
                     // I/O期间就绪的新通道先处理；不让慢后页独占整个循环。
                     if let Some(event) = events.try_join_next() {
                         pending_events.push_back(event.map_err(|error| Error::new("unavailable").with_message(format!("search task: {error}")))?);
@@ -331,33 +333,76 @@ async fn drive_stage(
                     }
                     if embedding.as_ref().is_some_and(|handle| handle.is_finished()) { break; }
                     if selected >= limit { enough = true; break; }
-                    if reads.objects.contains_key(key) || reads.raw.contains_key(key) { selected += 1; continue; }
-                    if reads.failed.contains(key) || reads.spent >= 30 { continue; }
+                    let key = &rank.sequence[seq_idx].1;
+                    if reads.objects.contains_key(key) || reads.raw.contains_key(key) { selected += 1; seq_idx += 1; continue; }
+                    if reads.failed.contains(key) || reads.spent >= 30 { seq_idx += 1; continue; }
                     if tokio::time::Instant::now() >= deadline { reads.deadline_capped = true; break; }
-                    reads.spent += 1;
-                    let content = if let Some(record) = key.strip_prefix("k:") {
-                        let candidate = rank.objects.iter().find(|value| retrieval::knowledge_record(value) == record).ok_or(crate::types::Error::new("unavailable"))?;
-                        tokio::time::timeout_at(deadline, load_selected_in_tx(&mut tx, ctx, candidate, scope, &cache)).await
+                    if key.starts_with("k:") {
+                        let max_batch = if events.is_empty() && embedding.is_none() {
+                            (limit - selected).min(30 - reads.spent)
+                        } else {
+                            1
+                        };
+                        let mut batch_keys: Vec<&String> = Vec::with_capacity(max_batch);
+                        let mut batch_candidates: Vec<&Value> = Vec::with_capacity(max_batch);
+                        while seq_idx < rank.sequence.len() && batch_keys.len() < max_batch {
+                            let next_key = &rank.sequence[seq_idx].1;
+                            if reads.objects.contains_key(next_key) || reads.raw.contains_key(next_key) {
+                                break;
+                            }
+                            if reads.failed.contains(next_key) {
+                                seq_idx += 1;
+                                continue;
+                            }
+                            let Some(record) = next_key.strip_prefix("k:") else {
+                                break;
+                            };
+                            let candidate = rank.objects.iter().find(|value| retrieval::knowledge_record(value) == record).ok_or(crate::types::Error::new("unavailable"))?;
+                            batch_keys.push(next_key);
+                            batch_candidates.push(candidate);
+                            seq_idx += 1;
+                        }
+                        reads.spent += batch_keys.len();
+                        let loaded = tokio::time::timeout_at(
+                            deadline,
+                            load_selected_batch_in_tx(&mut tx, ctx, &batch_candidates, scope, &cache, &mut semantic_tx_cache),
+                        ).await;
+                        match loaded {
+                            Ok(Err(error)) => return Err(error),
+                            Ok(Ok(items)) if tokio::time::Instant::now() < deadline => {
+                                for (item_key, content) in batch_keys.into_iter().zip(items) {
+                                    if let Some(content) = content {
+                                        reads.objects.insert(item_key.clone(), content);
+                                        selected += 1;
+                                    } else {
+                                        if restored_window { return Err(Error::new("stale_cursor")); }
+                                        reads.failed.insert(item_key.clone());
+                                    }
+                                }
+                            }
+                            Ok(Ok(_)) | Err(_) => { reads.deadline_capped = true; break; }
+                        }
                     } else {
+                        seq_idx += 1;
+                        reads.spent += 1;
                         let record = key.strip_prefix("raw:").ok_or(crate::types::Error::new("unavailable"))?;
                         let candidate = rank.raw.iter().find(|value| retrieval::raw_record(value).as_deref() == Some(record)).ok_or(crate::types::Error::new("unavailable"))?;
-                        tokio::time::timeout_at(deadline, async {
+                        let content = tokio::time::timeout_at(deadline, async {
                             let reply = crate::use_cases::knowledge_sources::recall_excerpts_in_tx(&mut tx, ctx, None, std::slice::from_ref(candidate)).await?;
                             Ok::<_, Error>(reply["hits"].as_array().and_then(|hits| hits.first()).cloned())
-                        }).await
-                    };
-                    match content {
-                        Ok(Err(error)) => return Err(error),
-                        Ok(Ok(Some(content))) if tokio::time::Instant::now() < deadline => {
-                            if key.starts_with("k:") { reads.objects.insert(key.clone(), content); }
-                            else { reads.raw.insert(key.clone(), content); }
-                            selected += 1;
+                        }).await;
+                        match content {
+                            Ok(Err(error)) => return Err(error),
+                            Ok(Ok(Some(content))) if tokio::time::Instant::now() < deadline => {
+                                reads.raw.insert(key.clone(), content);
+                                selected += 1;
+                            }
+                            Ok(Ok(None)) => {
+                                if restored_window { return Err(Error::new("stale_cursor")); }
+                                reads.failed.insert(key.clone());
+                            }
+                            Ok(Ok(Some(_))) | Err(_) => { reads.deadline_capped = true; break; }
                         }
-                        Ok(Ok(None)) => {
-                            if restored_window { return Err(Error::new("stale_cursor")); }
-                            reads.failed.insert(key.clone());
-                        }
-                        Ok(Ok(Some(_))) | Err(_) => { reads.deadline_capped = true; break; }
                     }
                 }
                 enough |= selected >= limit;
@@ -703,7 +748,9 @@ pub(super) async fn finish_search_stage(
         .into_iter()
         .filter(|v| v["kind"] == "memory")
         .collect();
-    assets.extend(crate::modules::assets::selected_in_tx(&mut tx, ctx, request.cid).await?);
+    if !request.cid.is_empty() {
+        assets.extend(crate::modules::assets::selected_in_tx(&mut tx, ctx, request.cid).await?);
+    }
     let items = valid_assets_in_tx(&mut tx, ctx, assets, None).await?;
     let page = retrieval::asset_directory(
         items.clone(),

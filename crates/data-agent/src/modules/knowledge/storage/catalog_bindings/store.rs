@@ -70,6 +70,99 @@ pub async fn read_selected_structure_in_tx(
     )
 }
 
+// 批量读取多条 (object_id, version, path) 的结构窄投影，保持与 read_selected_structure_in_tx 相同错误码。
+pub async fn read_selected_structures_batch_in_tx(
+    tx: &mut AppTx<'_>,
+    ctx: &AccessContext,
+    requests: &[(String, u64, String)],
+) -> Result<Vec<std::result::Result<Value, &'static str>>> {
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut sql = sqlx::QueryBuilder::<sqlx::MySql>::new("WITH req AS (");
+    for (index, (object_id, version, path)) in requests.iter().enumerate() {
+        if index == 0 {
+            sql.push("SELECT CAST(")
+                .push_bind(index as u64)
+                .push(" AS UNSIGNED) AS req_idx,")
+                .push_bind(object_id)
+                .push(" AS obj_id,CAST(")
+                .push_bind(*version)
+                .push(" AS UNSIGNED) AS ver,")
+                .push_bind(path)
+                .push(" AS epath");
+        } else {
+            sql.push(" UNION ALL SELECT CAST(")
+                .push_bind(index as u64)
+                .push(" AS UNSIGNED),")
+                .push_bind(object_id)
+                .push(",CAST(")
+                .push_bind(*version)
+                .push(" AS UNSIGNED),")
+                .push_bind(path);
+        }
+    }
+    sql.push(
+        ") SELECT req.req_idx,k.kind,k.name,k.version,k.source_id,\
+         JSON_EXTRACT(k.body,'$.related_ids') AS related_ids,m.mapping_state,",
+    );
+    sql.push(DIRECT_TABLE_ID).push(
+        ", (SELECT JSON_ARRAYAGG(JSON_OBJECT('entry_id',JSON_EXTRACT(e,'$.entry_id'),'path',JSON_EXTRACT(e,'$.path'),\
+          'source_facts',JSON_OBJECT('source_id',JSON_EXTRACT(e,'$.source_facts.source_id'),'version',JSON_EXTRACT(e,'$.source_facts.version'),\
+            'structured_evidence',JSON_EXTRACT(e,'$.source_facts.structured_evidence')),\
+          'suggestion',JSON_OBJECT('evidence',JSON_EXTRACT(e,'$.suggestion.evidence'),'material_refs',JSON_EXTRACT(e,'$.suggestion.material_refs')),\
+          'human_override',IF(JSON_TYPE(JSON_EXTRACT(e,'$.human_override'))='OBJECT',JSON_OBJECT('present',TRUE),NULL),\
+          'effective_structure',CASE WHEN JSON_TYPE(JSON_EXTRACT(e,'$.human_override'))='OBJECT' THEN JSON_EXTRACT(e,'$.human_override.structured_value')\
+            WHEN JSON_TYPE(JSON_EXTRACT(e,'$.suggestion.value'))='STRING' THEN JSON_EXTRACT(e,'$.suggestion.structured_value') ELSE JSON_EXTRACT(e,'$.source_facts.structured_value') END))\
+          FROM JSON_TABLE(k.body,'$.entries[*]' COLUMNS(e JSON PATH '$')) j \
+          WHERE req.epath='' OR BINARY JSON_UNQUOTE(JSON_EXTRACT(e,'$.entry_id'))=BINARY req.epath \
+             OR BINARY JSON_UNQUOTE(JSON_EXTRACT(e,'$.path'))=BINARY req.epath) AS entries \
+         FROM req \
+         JOIN knowledge_objects k ON k.id=req.obj_id AND k.space_id=",
+    );
+    sql.push_bind(&ctx.space_id).push(
+        " AND k.state='enabled' \
+         LEFT JOIN knowledge_dependency_states m ON m.owner_id=k.id AND m.owner_version=k.version \
+         WHERE TRUE",
+    );
+    push_table_access(&mut sql, ctx);
+    let rows = sql.build().fetch_all(tx.connection()).await?;
+    let mut results: Vec<std::result::Result<Value, &'static str>> =
+        (0..requests.len()).map(|_| Err("not_available")).collect();
+    for row in rows {
+        let req_idx = row.try_get::<u64, _>("req_idx")? as usize;
+        let Some((object, version, path)) = requests.get(req_idx) else {
+            continue;
+        };
+        if row.get::<u64, _>("version") != *version {
+            results[req_idx] = Err("stale_knowledge");
+            continue;
+        }
+        let entries = row
+            .get::<Option<sqlx::types::Json<Vec<Value>>>, _>("entries")
+            .map_or_else(Vec::new, |v| v.0);
+        if !path.is_empty() && entries.len() != 1 {
+            results[req_idx] = Err("invalid_evidence");
+            continue;
+        }
+        results[req_idx] = Ok(json!({
+            "id": object,
+            "kind": row.get::<String, _>("kind"),
+            "name": row.get::<String, _>("name"),
+            "version": version.to_string(),
+            "related_ids": row
+                .get::<Option<sqlx::types::Json<Value>>, _>("related_ids")
+                .map(|v| v.0)
+                .unwrap_or(json!([])),
+            "mapping_state": row.get::<Option<String>, _>("mapping_state"),
+            "source_id": row.get::<Option<String>, _>("source_id"),
+            "table_id": row.get::<Option<String>, _>("table_id"),
+            "entries": entries,
+        }));
+    }
+    Ok(results)
+}
+
 pub(in crate::modules::knowledge) async fn read_table_binding_in_tx(
     tx: &mut AppTx<'_>,
     ctx: &AccessContext,
@@ -105,6 +198,57 @@ pub(in crate::modules::knowledge) async fn read_table_binding_in_tx(
         "version":row.get::<u64,_>("version").to_string(),
         "entries":[{"path":"ddl","effective_value":row.get::<Option<String>,_>("ddl")}],
     }))
+}
+
+// 批量预取同一只读事务内结构绑定所引用的表头与 DDL，消除检索多命中时的重复查库。
+pub(in crate::modules::knowledge) async fn read_table_bindings_batch_in_tx(
+    tx: &mut AppTx<'_>,
+    ctx: &AccessContext,
+    ids: &[String],
+) -> Result<std::collections::HashMap<String, std::result::Result<Value, &'static str>>> {
+    let mut result = std::collections::HashMap::with_capacity(ids.len());
+    if ids.is_empty() {
+        return Ok(result);
+    }
+    for id in ids {
+        result.insert(id.clone(), Err("not_available"));
+    }
+    for chunk in ids.chunks(100) {
+        let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(
+            "SELECT k.id,k.kind,k.name,k.version,
+               (SELECT JSON_UNQUOTE(JSON_EXTRACT(j.entry,'$.effective_value'))
+                FROM JSON_TABLE(k.body,'$.entries[*]' COLUMNS(entry JSON PATH '$')) j
+                WHERE JSON_UNQUOTE(JSON_EXTRACT(j.entry,'$.path'))='ddl' LIMIT 1) AS ddl
+             FROM knowledge_objects k WHERE k.space_id=",
+        );
+        query
+            .push_bind(&ctx.space_id)
+            .push(" AND k.state='enabled' AND k.id IN (");
+        let mut keys = query.separated(",");
+        for id in chunk {
+            keys.push_bind(id);
+        }
+        query.push(")");
+        push_table_access(&mut query, ctx);
+        for row in query.build().fetch_all(tx.connection()).await? {
+            let id: String = row.get("id");
+            if row.get::<String, _>("kind") != "table" {
+                result.insert(id, Err("invalid_input"));
+                continue;
+            }
+            result.insert(
+                id.clone(),
+                Ok(json!({
+                    "id": id,
+                    "kind": "table",
+                    "name": row.get::<String, _>("name"),
+                    "version": row.get::<u64, _>("version").to_string(),
+                    "entries": [{"path": "ddl", "effective_value": row.get::<Option<String>, _>("ddl")}],
+                })),
+            );
+        }
+    }
+    Ok(result)
 }
 
 pub(in crate::modules::knowledge) async fn original_table_ddl_in_tx(

@@ -2,11 +2,20 @@
 members = ["tools/check-rust", "crates/data-agent", "apps/api", "apps/worker"]
 resolver = "3"
 
-# 本地开发也需要校验大模型文件与完整 JSON Schema 契约；优化热点依赖以降低冷启动与每次检索开销。
+# 本地开发也需要校验大模型文件、完整 JSON Schema 契约与批量数据库读写；优化热点依赖以降低冷启动与每次检索开销。
 [profile.dev.package.sha2]
 opt-level = 3
 
 [profile.dev.package.jsonschema]
+opt-level = 3
+
+[profile.dev.package.jsonschema-regex]
+opt-level = 3
+
+[profile.dev.package.jsonschema-value]
+opt-level = 3
+
+[profile.dev.package.referencing]
 opt-level = 3
 
 [profile.dev.package.regex]
@@ -15,5 +24,41 @@ opt-level = 3
 [profile.dev.package.regex-automata]
 opt-level = 3
 
+[profile.dev.package.regex-syntax]
+opt-level = 3
+
+[profile.dev.package.fancy-regex]
+opt-level = 3
+
+[profile.dev.package.aho-corasick]
+opt-level = 3
+
+[profile.dev.package.memchr]
+opt-level = 3
+
+[profile.dev.package.fluent-uri]
+opt-level = 3
+
+[profile.dev.package.serde]
+opt-level = 3
+
+[profile.dev.package.serde_core]
+opt-level = 3
+
 [profile.dev.package.serde_json]
+opt-level = 3
+
+[profile.dev.package.ahash]
+opt-level = 3
+
+[profile.dev.package.hashbrown]
+opt-level = 3
+
+[profile.dev.package.sqlx-core]
+opt-level = 3
+
+[profile.dev.package.sqlx-mysql]
+opt-level = 3
+
+[profile.dev.package.sqlparser]
 opt-level = 3

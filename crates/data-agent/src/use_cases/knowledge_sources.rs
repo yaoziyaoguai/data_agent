@@ -187,7 +187,7 @@ pub async fn assert_selected_in_tx(
     // 依赖索引传递核验：有效层陈述的引用与知识支持按登记修订逐层比对，下游对象
     // 依据失效立即报stale_knowledge，不等扇出作业。旧成果没有索引状态时按unknown
     // 处理，不硬失败；实际贡献根与权限门走contribution_roots查询。
-    let verdict = super::dependency_validation::walk_selected_required_in_tx(
+    let verdict = super::knowledge::walk_selected_required_batch_in_tx(
         tx,
         &ctx.space_id,
         &[knowledge::dependency_index::DependencySelection {

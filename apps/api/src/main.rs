@@ -26,9 +26,22 @@ pub struct State {
 }
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    data_agent::contracts::initialize_validators()?;
     let space = data_agent::modules::access::default_space()?;
-    let pool = persistence::connect(&env::var("DATA_AGENT_DATABASE_URL")?).await?;
+    let database_url = env::var("DATA_AGENT_DATABASE_URL")?;
+    // 契约全量预热与数据库连接/迁移互不依赖，并行启动并在监听与使用契约前全部汇合。
+    let ((), pool) = tokio::try_join!(
+        async {
+            tokio::task::spawn_blocking(data_agent::contracts::initialize_validators)
+                .await
+                .map_err(Box::<dyn std::error::Error>::from)?
+                .map_err(Box::<dyn std::error::Error>::from)
+        },
+        async {
+            persistence::connect(&database_url)
+                .await
+                .map_err(Box::<dyn std::error::Error>::from)
+        }
+    )?;
     let live = live_events::LiveEvents::start(&pool)?;
     let state = State {
         pool,

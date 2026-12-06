@@ -300,7 +300,9 @@ pub use excerpts::{attach_lexical_matches, attach_matches};
 mod search_reply;
 pub use search_reply::{SEARCH_REPLY_LIMIT, bounded_search_reply, search_preview};
 mod store;
-pub use store::{content_candidates_scoped_in_tx, index_in_tx, long_platform_source_ids_in_tx};
+pub use store::{
+    content_candidates_scoped_in_tx, index_batch_in_tx, index_in_tx, long_platform_source_ids_in_tx,
+};
 pub use store::{record_source_projection_in_tx, source_projection_states_in_tx};
 
 // 两个 SQL 来源共用一条词法路；同一规范 record 保留最高相关性和原定位。

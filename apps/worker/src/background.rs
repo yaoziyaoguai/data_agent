@@ -24,7 +24,10 @@ pub fn start(
     let mut jobs = JoinSet::new();
     let source_worker = id();
     let query_worker = id();
-    let idle = |count| tokio::time::sleep(super::backoff_delay(count));
+    let idle = |count| async move {
+        tokio::time::sleep(super::backoff_delay(count)).await;
+        false
+    };
     let sync_ready = delivery_ready.clone();
     loop_job(
         &mut jobs,
@@ -99,8 +102,9 @@ pub fn start(
             let ready = query_ready.clone();
             async move {
                 tokio::select! {
-                    _ = ready.notified() => {}
-                    _ = tokio::time::sleep(super::interactive_delay(count)) => {}
+                    biased;
+                    _ = ready.notified() => true,
+                    _ = tokio::time::sleep(super::interactive_delay(count)) => false,
                 }
             }
         },
@@ -123,7 +127,10 @@ pub fn start_session_cleanup(
         pool,
         shutdown,
         "session_cleanup",
-        |_| tokio::time::sleep(Duration::from_secs(60)),
+        |_| async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            false
+        },
         |pool| async move {
             let sessions = access::prune_sessions(&pool).await?;
             let receipts = receipts::prune_expired(&pool).await?;
@@ -151,7 +158,7 @@ fn loop_job<F, Fut, Wait>(
 ) where
     F: FnMut(MySqlPool) -> Fut + Send + 'static,
     Fut: Future<Output = Result<bool>> + Send,
-    Wait: Future<Output = ()> + Send,
+    Wait: Future<Output = bool> + Send,
 {
     let pool = pool.clone();
     let mut shutdown = shutdown.clone();
@@ -167,11 +174,12 @@ fn loop_job<F, Fut, Wait>(
                 Ok(false) => {}
                 Err(error) => eprintln!("{name}_worker_failure code={}", error.code),
             }
-            tokio::select! {
+            let woken = tokio::select! {
+                biased;
                 _ = shutdown.changed() => break,
-                _ = wait(idle) => {}
-            }
-            idle = idle.saturating_add(1);
+                woken = wait(idle) => woken,
+            };
+            idle = if woken { 0 } else { idle.saturating_add(1) };
         }
         eprintln!("worker_background_stopped name={name}");
     });

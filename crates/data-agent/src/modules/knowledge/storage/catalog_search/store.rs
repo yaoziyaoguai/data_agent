@@ -194,9 +194,63 @@ pub async fn matching_scoped_in_tx(
         .collect())
 }
 
+// 仅当全部查询词项不含 JSON 转义字符、全角冒号或特殊 Unicode 时启用对象级无损预滤，
+// 在展开 JSON_TABLE 前先筛除完全不含命中词的对象，保证与全量展开 100% 同结果。
+fn can_prefilter_json_body(terms: &[String]) -> bool {
+    !terms.iter().take(24).any(|term| {
+        term.chars().any(|c| {
+            matches!(c, '"' | '\\' | '/' | '：')
+                || c.is_whitespace()
+                || c.is_control()
+                || !(c.is_ascii()
+                    || ('\u{3000}'..='\u{9FFF}').contains(&c)
+                    || ('\u{F900}'..='\u{FAFF}').contains(&c)
+                    || ('\u{FF00}'..='\u{FFEF}').contains(&c))
+        })
+    })
+}
+
+fn escape_icu_regex(term: &str) -> String {
+    let mut out = String::with_capacity(term.len() + 4);
+    for ch in term.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '+' | '*' | '?' | '^' | '$' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn escape_like_pattern(term: &str) -> String {
+    let mut out = String::with_capacity(term.len() + 4);
+    out.push('%');
+    for ch in term.chars() {
+        if matches!(ch, '!' | '%' | '_') {
+            out.push('!');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
+}
+
+fn prefilter_regex_pattern(terms: &[String]) -> String {
+    terms
+        .iter()
+        .take(24)
+        .map(|term| escape_icu_regex(term))
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
 // 在 owner 内展开与 KNOWLEDGE_PROJECTION 相同的窗口；query 只参与评分。
 // consumed 是本来源排序结果中已消费的原始行数，不能用跨来源去重后的数量推进。
-// entry_rows保持物化，避免MySQL合并多次引用时使业务域相关JSON_TABLE条件丢行。
+// 外层 WHERE 仅扫描名称、类型、条目标签与有效正文（跳过冗长 source_facts/suggestion 序列化），
+// 对含 query_example 结构或非空 statements 的对象无条件放行，MySQL 在展开 JSON_TABLE 前先筛除未命中对象，
+// 保证与全量展开 100% 同结果，同时保留 WITH entry_rows / FORCE INDEX 查询形态与物化边界。
 #[allow(clippy::too_many_arguments)]
 pub async fn matching_content_in_tx(
     tx: &mut AppTx<'_>,
@@ -213,27 +267,39 @@ pub async fn matching_content_in_tx(
     if quota == 0 || terms.is_empty() || allowed.is_some_and(|ids| ids.is_empty()) {
         return Ok(vec![]);
     }
+    let query_terms: Vec<&String> = terms.iter().take(24).collect();
+    let prefilter = can_prefilter_json_body(terms);
     let mut sql = sqlx::QueryBuilder::<sqlx::MySql>::new(
         "WITH entry_rows AS (SELECT k.id,k.version,k.name,k.kind, \
-         JSON_EXTRACT(j.e,'$.entry_id') AS entry_id, \
-         JSON_EXTRACT(j.e,'$.path') AS path, \
-         CASE WHEN k.kind='document' THEN JSON_EXTRACT(j.e,'$.suggestion.statements') \
-              WHEN JSON_TYPE(JSON_EXTRACT(j.e,'$.human_override'))='OBJECT' THEN JSON_EXTRACT(j.e,'$.human_override.statements') \
-              WHEN JSON_TYPE(JSON_EXTRACT(j.e,'$.suggestion.value'))='STRING' THEN JSON_EXTRACT(j.e,'$.suggestion.statements') \
-              ELSE JSON_EXTRACT(j.e,'$.source_facts.statements') END AS statements, \
-         CASE WHEN JSON_TYPE(JSON_EXTRACT(j.e,'$.label'))='STRING' \
-              THEN JSON_UNQUOTE(JSON_EXTRACT(j.e,'$.label')) ELSE '' END AS label, \
-         COALESCE(JSON_UNQUOTE(JSON_EXTRACT(j.e,'$.effective_structure.kind'))='query_example',FALSE) AS is_query_example, \
-         CASE WHEN JSON_TYPE(JSON_EXTRACT(j.e,'$.effective_structure.applicable_question'))='STRING' \
-              THEN JSON_UNQUOTE(JSON_EXTRACT(j.e,'$.effective_structure.applicable_question')) ELSE '' END AS question, \
-         CASE WHEN JSON_TYPE(JSON_EXTRACT(j.e,'$.effective_structure.parameters'))='ARRAY' \
-              THEN JSON_EXTRACT(j.e,'$.effective_structure.parameters') ELSE JSON_ARRAY() END AS parameters, \
-         JSON_UNQUOTE(JSON_EXTRACT(j.e,'$.effective_value')) AS text \
+         j.entry_id,j.path, \
+         CASE WHEN k.kind='document' THEN j.sugg_stmts \
+              WHEN JSON_TYPE(j.human_override)='OBJECT' THEN j.human_stmts \
+              WHEN JSON_TYPE(j.sugg_val)='STRING' THEN j.sugg_stmts \
+              ELSE j.src_stmts END AS statements, \
+         CASE WHEN JSON_TYPE(j.label)='STRING' THEN JSON_UNQUOTE(j.label) ELSE '' END AS label, \
+         COALESCE(JSON_UNQUOTE(j.eff_kind)='query_example',FALSE) AS is_query_example, \
+         CASE WHEN JSON_TYPE(j.eff_q)='STRING' THEN JSON_UNQUOTE(j.eff_q) ELSE '' END AS question, \
+         CASE WHEN JSON_TYPE(j.eff_params)='ARRAY' THEN j.eff_params ELSE JSON_ARRAY() END AS parameters, \
+         JSON_UNQUOTE(j.eff_val) AS text \
          FROM knowledge_objects AS k FORCE INDEX(PRIMARY), \
-         JSON_TABLE(k.body,'$.entries[*]' COLUMNS(e JSON PATH '$')) AS j \
+         JSON_TABLE(k.body,'$.entries[*]' COLUMNS(\
+           entry_id JSON PATH '$.entry_id',\
+           path JSON PATH '$.path',\
+           label JSON PATH '$.label',\
+           human_override JSON PATH '$.human_override',\
+           sugg_val JSON PATH '$.suggestion.value',\
+           sugg_stmts JSON PATH '$.suggestion.statements',\
+           human_stmts JSON PATH '$.human_override.statements',\
+           src_stmts JSON PATH '$.source_facts.statements',\
+           eff_kind JSON PATH '$.effective_structure.kind',\
+           eff_q JSON PATH '$.effective_structure.applicable_question',\
+           eff_params JSON PATH '$.effective_structure.parameters',\
+           eff_val JSON PATH '$.effective_value'\
+         )) AS j \
          WHERE k.space_id=",
     );
-    sql.push_bind(&ctx.space_id).push(" AND k.state='enabled'");
+    sql.push_bind(&ctx.space_id)
+        .push(" AND k.state='enabled' AND JSON_TYPE(j.eff_val)='STRING' AND BINARY COALESCE(JSON_UNQUOTE(j.path),'') NOT IN ('ddl','etl')");
     if let Some(ids) = allowed {
         sql.push(" AND k.id IN (");
         let mut keys = sql.separated(",");
@@ -242,20 +308,56 @@ pub async fn matching_content_in_tx(
         }
         sql.push(")");
     }
+    if prefilter {
+        let haystack = "CONCAT(k.name,' ',k.kind,' ',\
+            COALESCE(CAST(JSON_EXTRACT(k.body,'$.entries[*].label') AS CHAR CHARACTER SET utf8mb4),''),' ',\
+            COALESCE(CAST(JSON_EXTRACT(k.body,'$.entries[*].effective_value') AS CHAR CHARACTER SET utf8mb4),''))";
+        sql.push(
+            " AND (k.kind='query_example' \
+             OR JSON_CONTAINS(COALESCE(JSON_EXTRACT(k.body,'$.entries[*].effective_structure.kind'),JSON_ARRAY()),'\"query_example\"') \
+             OR JSON_EXTRACT(k.body,'$.entries[*].*.statements[0]') IS NOT NULL \
+             OR INSTR(LOWER(k.name),",
+        )
+        .push_bind(query.to_lowercase())
+        .push(")>0 OR ");
+        if query_terms.len() == 1 {
+            let term = query_terms[0];
+            if !term.chars().any(|c| c.is_ascii_alphabetic()) {
+                sql.push("LOCATE(")
+                    .push_bind(term.clone())
+                    .push(",")
+                    .push(haystack)
+                    .push(" COLLATE utf8mb4_bin)>0)");
+            } else {
+                sql.push(haystack)
+                    .push(" LIKE ")
+                    .push_bind(escape_like_pattern(term))
+                    .push(" ESCAPE '!')");
+            }
+        } else {
+            sql.push("REGEXP_LIKE(")
+                .push(haystack)
+                .push(",")
+                .push_bind(prefilter_regex_pattern(terms))
+                .push(",'i'))");
+        }
+    }
     scope.push_constraints(&mut sql, "k.id", "k.kind", "k.body");
     sql.push(
-        " AND JSON_TYPE(JSON_EXTRACT(j.e,'$.effective_value'))='STRING' \
-         AND BINARY COALESCE(JSON_UNQUOTE(JSON_EXTRACT(j.e,'$.path')),'') NOT IN ('ddl','etl')), \
-         statement_rows AS (SELECT /*+ NO_MERGE(entry_rows) */ entry_rows.*,s.i,JSON_EXTRACT(s.value,'$.statement_id') AS statement_id, \
+        "), stmt_entries AS (SELECT /*+ NO_MERGE(entry_rows) */ entry_rows.* FROM entry_rows \
+           WHERE entry_rows.statements IS NOT NULL AND JSON_TYPE(entry_rows.statements)='ARRAY' AND JSON_LENGTH(entry_rows.statements)>0",
+    );
+    if !include_document_statements {
+        sql.push(" AND entry_rows.kind<>'document'");
+    }
+    sql.push(
+        "), statement_rows AS (SELECT /*+ NO_MERGE(stmt_entries) */ stmt_entries.*,s.i,JSON_EXTRACT(s.value,'$.statement_id') AS statement_id, \
            CONCAT(JSON_UNQUOTE(JSON_EXTRACT(s.value,'$.text')), \
              IF(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(s.value,'$.scope_text')),'')='', '', \
                CONCAT(CHAR(10 USING utf8mb4),JSON_UNQUOTE(JSON_EXTRACT(s.value,'$.scope_text'))))) AS statement_text \
-           FROM entry_rows,JSON_TABLE(CAST(COALESCE(statements,JSON_ARRAY()) AS JSON),'$[*]' \
+           FROM stmt_entries,JSON_TABLE(CAST(COALESCE(stmt_entries.statements,JSON_ARRAY()) AS JSON),'$[*]' \
              COLUMNS(i FOR ORDINALITY,value JSON PATH '$')) s",
     );
-    if !include_document_statements {
-        sql.push(" WHERE entry_rows.kind<>'document'");
-    }
     sql.push(
         "), \
          mapped_statements AS (SELECT statement_rows.*, \

@@ -1,6 +1,4 @@
-use super::{
-    DependencyRow, DependencySelection, ObjectDependencies, content_fingerprint, rows_for_object,
-};
+use super::{DependencyRow, DependencySelection, ObjectDependencies, rows_for_object};
 use crate::{
     persistence::AppTx,
     types::{AccessContext, Error, Result},
@@ -30,46 +28,7 @@ pub async fn persist_in_tx(tx: &mut AppTx<'_>, ctx: &AccessContext, object: &Val
         .and_then(|value| value.parse::<u64>().ok())
         .ok_or(Error::new("invalid_input"))?;
     let indexed: ObjectDependencies = rows_for_object(object)?;
-    sqlx::query("DELETE FROM knowledge_dependencies WHERE owner_id=? AND owner_version=?")
-        .bind(owner_id)
-        .bind(version)
-        .execute(tx.connection())
-        .await?;
-    sqlx::query("DELETE FROM knowledge_dependency_states WHERE owner_id=? AND owner_version=?")
-        .bind(owner_id)
-        .bind(version)
-        .execute(tx.connection())
-        .await?;
-    for row in indexed.rows {
-        sqlx::query("INSERT IGNORE INTO knowledge_dependencies(owner_id,owner_version,space_id,entry_path,layer,purpose,role,effective,target_kind,target_id,target_revision,target_path,target_fingerprint) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")
-            .bind(&row.owner_id)
-            .bind(row.owner_version)
-            .bind(&ctx.space_id)
-            .bind(&row.entry_path)
-            .bind(&row.layer)
-            .bind(&row.purpose)
-            .bind(&row.role)
-            .bind(row.effective)
-            .bind(&row.target_kind)
-            .bind(&row.target_id)
-            .bind(row.target_revision)
-            .bind(&row.target_path)
-            .bind(&row.target_fingerprint)
-            .execute(tx.connection())
-            .await?;
-    }
-    sqlx::query("INSERT INTO knowledge_dependency_states(owner_id,owner_version,space_id,mapping_state) VALUES(?,?,?,?)")
-        .bind(owner_id)
-        .bind(version)
-        .bind(&ctx.space_id)
-        .bind(if indexed.complete {
-            "complete"
-        } else {
-            "unknown"
-        })
-        .execute(tx.connection())
-        .await?;
-    Ok(())
+    super::batch::persist_batch_in_tx(tx, ctx, &[(owner_id, version, &indexed)]).await
 }
 
 // 补记目标相关内容指纹：平台正文由调用方按登记修订读入；文档/知识优先同版
@@ -79,84 +38,7 @@ pub async fn write_target_fingerprints_in_tx(
     rows: &[DependencyRow],
     platform_bodies: &HashMap<(String, u64), String>,
 ) -> Result<()> {
-    let mut seen = HashSet::new();
-    let mut object_pairs: Vec<(String, u64)> = Vec::new();
-    for row in rows {
-        if !seen.insert((
-            row.target_kind.clone(),
-            row.target_id.clone(),
-            row.target_revision,
-        )) {
-            continue;
-        }
-        if row.target_kind != "platform" {
-            object_pairs.push((row.target_id.clone(), row.target_revision));
-        }
-    }
-    let mut object_contents: HashMap<(String, u64), Value> = HashMap::new();
-    for chunk in object_pairs.chunks(200) {
-        if chunk.is_empty() {
-            continue;
-        }
-        let tuple_list = placeholders(chunk.len(), 2);
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT id AS object_id,version,body FROM knowledge_objects WHERE (id,version) IN ({tuple_list}) \
-             UNION ALL SELECT v.object_id,v.version,v.archived_body FROM knowledge_revisions v \
-             WHERE (v.object_id,v.version) IN ({tuple_list}) AND v.archived_body IS NOT NULL AND NOT EXISTS \
-             (SELECT 1 FROM knowledge_objects k WHERE k.id=v.object_id AND k.version=v.version)"
-        )));
-        for _ in 0..2 {
-            for (id, revision) in chunk {
-                query = query.bind(id).bind(revision);
-            }
-        }
-        for record in query.fetch_all(tx.connection()).await? {
-            object_contents.insert(
-                (
-                    record.get::<String, _>("object_id"),
-                    record.get::<u64, _>("version"),
-                ),
-                record.get::<sqlx::types::Json<Value>, _>("body").0,
-            );
-        }
-    }
-    for row in rows {
-        let fingerprint = if row.target_kind == "platform" {
-            platform_bodies
-                .get(&(row.target_id.clone(), row.target_revision))
-                .map(|body| {
-                    content_fingerprint(
-                        &row.target_kind,
-                        &Value::String(body.clone()),
-                        &row.target_path,
-                    )
-                })
-        } else {
-            object_contents
-                .get(&(row.target_id.clone(), row.target_revision))
-                .map(|body| content_fingerprint(&row.target_kind, body, &row.target_path))
-        };
-        let Some(fingerprint) = fingerprint else {
-            continue;
-        };
-        sqlx::query(
-            "UPDATE knowledge_dependencies SET target_fingerprint=? WHERE owner_id=? AND owner_version=? AND entry_path=? AND layer=? AND purpose=? AND role=? AND target_kind=? AND target_id=? AND target_revision=? AND target_path=?",
-        )
-        .bind(&fingerprint)
-        .bind(&row.owner_id)
-        .bind(row.owner_version)
-        .bind(&row.entry_path)
-        .bind(&row.layer)
-        .bind(&row.purpose)
-        .bind(&row.role)
-        .bind(&row.target_kind)
-        .bind(&row.target_id)
-        .bind(row.target_revision)
-        .bind(&row.target_path)
-        .execute(tx.connection())
-        .await?;
-    }
-    Ok(())
+    super::batch::write_target_fingerprints_batch_in_tx(tx, rows, platform_bodies).await
 }
 
 // 保存侧的存在性判定：按反向索引一次查询确认是否有有效依赖行指向该对象。
@@ -365,11 +247,11 @@ pub async fn resolve_selection_in_tx(
     })
 }
 
-// 批量先核已索引的规范 entry_path，只对未命中的旧 entry_id 回退单条存档正文解析。
-pub async fn resolve_selections_in_tx(
+// 批量解析规范 entry_path 并保留无法定位的 None 语义，供依赖传递游走将每层多次往返压为一次。
+pub async fn resolve_selections_exact_in_tx(
     tx: &mut AppTx<'_>,
     selections: &[DependencySelection],
-) -> Result<Vec<DependencySelection>> {
+) -> Result<Vec<Option<DependencySelection>>> {
     let mut non_empty = Vec::new();
     let mut seen = HashSet::new();
     for selection in selections {
@@ -396,6 +278,8 @@ pub async fn resolve_selections_in_tx(
             ));
         }
     }
+    let mut fallback_cache: HashMap<DependencySelection, Option<DependencySelection>> =
+        HashMap::new();
     let mut resolved = Vec::with_capacity(selections.len());
     for selection in selections {
         if selection.path.is_empty()
@@ -405,17 +289,34 @@ pub async fn resolve_selections_in_tx(
                 selection.path.clone(),
             ))
         {
-            resolved.push(selection.clone());
+            resolved.push(Some(selection.clone()));
+        } else if let Some(cached) = fallback_cache.get(selection) {
+            resolved.push(cached.clone());
         } else {
-            resolved.push(resolve_selection_in_tx(tx, selection).await?.unwrap_or(
-                DependencySelection {
-                    path: String::new(),
-                    ..selection.clone()
-                },
-            ));
+            let single = resolve_selection_in_tx(tx, selection).await?;
+            fallback_cache.insert(selection.clone(), single.clone());
+            resolved.push(single);
         }
     }
     Ok(resolved)
+}
+
+// 批量先核已索引的规范 entry_path，只对未命中的旧 entry_id 回退单条存档正文解析。
+pub async fn resolve_selections_in_tx(
+    tx: &mut AppTx<'_>,
+    selections: &[DependencySelection],
+) -> Result<Vec<DependencySelection>> {
+    let exact = resolve_selections_exact_in_tx(tx, selections).await?;
+    Ok(selections
+        .iter()
+        .zip(exact)
+        .map(|(selection, item)| {
+            item.unwrap_or(DependencySelection {
+                path: String::new(),
+                ..selection.clone()
+            })
+        })
+        .collect())
 }
 
 // 选中范围保留在索引读取中，不能把同对象另一个条目的依赖带进来。

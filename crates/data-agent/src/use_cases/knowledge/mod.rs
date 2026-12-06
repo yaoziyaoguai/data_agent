@@ -3,17 +3,20 @@ pub use maintenance::{
     KnowledgeChange, KnowledgeVersionAction, edit, edit_batch, edit_entries, write,
 };
 mod catalog;
+pub(in crate::use_cases) use catalog::after_seeded_in_tx;
 pub(super) use catalog::semantic_object_in_tx;
 pub(crate) use catalog::sync_catalog;
-use catalog::{current_catalog_in_tx, sources_in_tx};
+use catalog::{current_catalog_in_tx, semantic_object_cached_in_tx, sources_in_tx};
 mod references;
 pub(super) use references::check_adoptable_refs_in_tx;
+pub(in crate::use_cases) use references::walk_selected_required_batch_in_tx;
+use references::{
+    SemanticTxCache, check_input_structure_sources_in_tx, checked_refs_cached_in_tx,
+    current_structure_refs_cached_in_tx, walk_required_batch_in_tx,
+};
 pub(super) use references::{assert_selection_sources_in_tx, check_refs_for_task_in_tx};
 pub use references::{
     assert_source_in_tx, check_delivered_refs_in_tx, check_refs_in_tx, history_check_refs_in_tx,
-};
-use references::{
-    check_input_structure_sources_in_tx, checked_refs_in_tx, current_structure_refs_in_tx,
 };
 mod indexing;
 use indexing::depends_on_source;
@@ -26,7 +29,9 @@ pub use search_cursor::SearchContinuation;
 use search_cursor::{SEARCH_CURSOR_BYTES, SavedLocation};
 mod search_candidates;
 pub use search_candidates::{ScopedSearchRequest, ScopedSearchStage, StageReads, VerdictCache};
-use search_candidates::{load_selected_in_tx, ordered_candidates_with, ranked_candidates_in_tx};
+use search_candidates::{
+    load_selected_batch_in_tx, ordered_candidates_with, ranked_candidates_in_tx,
+};
 mod search_stage;
 use search_stage::finish_search_stage;
 pub use search_stage::{restore_search_stage_outside_lock, search_stage_outside_lock};
@@ -67,9 +72,35 @@ pub async fn initialize(pool: &MySqlPool, space: &str) -> Result<()> {
     if !initialized {
         sync_catalog(pool, &ctx).await?;
     }
+    // 启动归属补登只读轻量头信息（id/kind/字段related_ids），不搬运全部 547 份对象正文。
     let mut tx = AppTx::begin(pool).await?;
-    let objects = knowledge::list_in_tx(&mut tx, &ctx, false).await?;
-    super::semantic_governance::register_objects_in_tx(&mut tx, &ctx, &objects).await?;
+    let heads = knowledge::ownership_heads_in_tx(&mut tx, &ctx).await?;
+    let tables: std::collections::HashSet<&str> = heads
+        .iter()
+        .filter(|(_, kind, _)| kind == "table")
+        .map(|(id, _, _)| id.as_str())
+        .collect();
+    let rows: Vec<(String, String, &'static str)> = heads
+        .iter()
+        .map(|(object_id, kind, related)| {
+            let authority = if kind == "field" {
+                related
+                    .iter()
+                    .find(|parent| tables.contains(parent.as_str()))
+                    .cloned()
+                    .unwrap_or_else(|| object_id.clone())
+            } else {
+                object_id.clone()
+            };
+            let source = if kind == "table" || kind == "field" {
+                "datasight"
+            } else {
+                "system"
+            };
+            (object_id.clone(), authority, source)
+        })
+        .collect();
+    access::register_batch_in_tx(&mut tx, &ctx, &rows).await?;
     tx.commit().await
 }
 pub async fn catalog_reader(ctx: &AccessContext) -> Result<AccessContext> {
@@ -195,6 +226,11 @@ pub async fn list(
         }
     };
     let mut values = values;
+    // 同只读事务内复用整理状态与常用表偏好，避免多字段命中同表/同来源时重复查询。
+    let mut prep_cache: std::collections::HashMap<(String, u64), Value> =
+        std::collections::HashMap::new();
+    let mut pref_cache: std::collections::HashMap<String, Option<Value>> =
+        std::collections::HashMap::new();
     for value in &mut values {
         // 工具采用元信息由检索工具保留；维护HTTP沿用正式对象契约。05切片2起
         // 检索命中对象为窄读装配，条目级瞬态键（窄读定位/必要来源）不进HTTP契约。
@@ -220,10 +256,38 @@ pub async fn list(
         value["prefill_status"] =
             ingestion::prefill_status_in_tx(&mut tx, ctx, value["id"].as_str().unwrap_or(""))
                 .await?;
-        value["preparation_status"] = preparation_status_in_tx(&mut tx, ctx, value).await?;
-        if let Some(preference) =
-            ingestion::read_analysis_preference_in_tx(&mut tx, ctx, value).await?
-        {
+        value["preparation_status"] = if let Some(key) = ingestion::preparation_source_of(value) {
+            if let Some(cached) = prep_cache.get(&key) {
+                cached.clone()
+            } else {
+                let status = preparation_status_in_tx(&mut tx, ctx, value).await?;
+                prep_cache.insert(key, status.clone());
+                status
+            }
+        } else {
+            Value::Null
+        };
+        let table_pref_key = match value["kind"].as_str() {
+            Some("table") => value["id"].as_str().map(str::to_owned),
+            Some("field") => value["related_ids"].as_array().and_then(|ids| {
+                ids.iter()
+                    .find_map(|v| v.as_str().filter(|id| id.starts_with("table-")))
+                    .map(str::to_owned)
+            }),
+            _ => None,
+        };
+        let preference = if let Some(table_id) = table_pref_key {
+            if let Some(cached) = pref_cache.get(&table_id) {
+                cached.clone()
+            } else {
+                let loaded = ingestion::read_analysis_preference_in_tx(&mut tx, ctx, value).await?;
+                pref_cache.insert(table_id, loaded.clone());
+                loaded
+            }
+        } else {
+            None
+        };
+        if let Some(preference) = preference {
             value["analysis_preference"] = preference;
         }
     }

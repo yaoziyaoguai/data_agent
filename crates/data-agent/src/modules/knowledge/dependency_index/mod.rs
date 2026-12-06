@@ -1,10 +1,13 @@
+#[path = "batch/store.rs"]
+mod batch;
 mod store;
 
+pub use batch::{dependents_exist_batch_in_tx, persist_batch_in_tx};
 pub use store::{
     complete_members_in_tx, complete_selections_in_tx, dependent_spaces_in_tx, dependents_in_tx,
     effective_required_in_tx, has_dependents_in_tx, mapping_complete_in_tx, persist_in_tx,
-    register_table_binding_in_tx, resolve_selection_in_tx, resolve_selections_in_tx,
-    selected_contribution_roots_in_tx, selected_dependencies_in_tx,
+    register_table_binding_in_tx, resolve_selection_in_tx, resolve_selections_exact_in_tx,
+    resolve_selections_in_tx, selected_contribution_roots_in_tx, selected_dependencies_in_tx,
     write_target_fingerprints_in_tx,
 };
 
@@ -81,6 +84,11 @@ fn relevant_content(kind: &str, body: &Value, path: &str) -> String {
 // 目标相关内容指纹：指纹缺失（快照读不到或未填充）在读取侧按保守失效处理。
 pub(crate) fn content_fingerprint(kind: &str, body: &Value, path: &str) -> String {
     crate::types::fingerprint(&serde_json::json!(relevant_content(kind, body, path)))
+}
+
+// 平台来源正文直接按原文计算指纹，避免为每次查表额外克隆大字符串进 Value。
+pub(crate) fn platform_content_fingerprint(body: &str) -> String {
+    crate::types::fingerprint(&serde_json::json!(body))
 }
 
 // 条目有效层沿用语义投影的优先级：人工确认优先，其次模型建议，最后来源事实。

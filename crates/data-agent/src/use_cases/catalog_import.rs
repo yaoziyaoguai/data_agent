@@ -230,16 +230,17 @@ async fn apply_table(
     let table_id = scope_objects[0]["id"]
         .as_str()
         .ok_or(Error::new("invalid_input"))?;
-    for object in &scope_objects {
-        access::register_in_tx(
-            tx,
-            ctx,
-            object["id"].as_str().unwrap_or(""),
-            table_id,
-            "datasight",
-        )
-        .await?;
-    }
+    let ownership_rows: Vec<(String, String, &'static str)> = scope_objects
+        .iter()
+        .map(|object| {
+            (
+                object["id"].as_str().unwrap_or("").to_owned(),
+                table_id.to_owned(),
+                "datasight",
+            )
+        })
+        .collect();
+    access::register_batch_in_tx(tx, ctx, &ownership_rows).await?;
     let mut ids = vec![table_id.to_owned()];
     // 仅兼容从零合成夹具中的明确别名，平台对象按 namespace + id 定位。
     if let Some(alias) =
@@ -258,6 +259,7 @@ async fn apply_table(
         ingestion::save_catalog_table_in_tx(tx, ctx, read, page_namespace, table).await?;
     let objects = ingestion::catalog::objects(ctx, page_namespace, table, version)?;
     let prefill = std::env::var("DATA_AGENT_PREFILL_MODE").ok();
+    let mut saved_objects = Vec::new();
     // 新对象与既有对象使用同一个来源/知识小事务；人工值仍通过正式合并规则保护。
     for candidate in &objects {
         let id = candidate["id"].as_str().unwrap_or("");
@@ -279,14 +281,7 @@ async fn apply_table(
                     Err(error) => return Err(error),
                 };
         if let Some(updated) = updated {
-            // 保存后跨模块登记（指纹补记/扇出）须在下方continue之前：continue只跳过
-            // 预填排队，登记语义属于保存本身，新对象首版也要执行。
-            super::dependency_registration::after_content_saved_in_tx(
-                tx,
-                ctx,
-                std::slice::from_ref(&updated),
-            )
-            .await?;
+            saved_objects.push(updated.clone());
             if prefill.as_deref() == Some("disabled") {
                 continue;
             }
@@ -319,6 +314,8 @@ async fn apply_table(
             .await?;
         }
     }
+    // 保存后跨模块登记（指纹补记/扇出）覆盖本表全部新建与改版对象，不受预填 continue 跳过影响。
+    super::knowledge::after_seeded_in_tx(tx, ctx, &saved_objects).await?;
 
     Ok(
         json!({"source_id":ingestion::catalog::source_id(&ctx.space_id,page_namespace,table["id"].as_str().unwrap_or("")),

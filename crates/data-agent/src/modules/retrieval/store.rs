@@ -6,9 +6,91 @@ pub async fn index_in_tx(tx: &mut AppTx<'_>, space: &str, object: &Value) -> Res
     Ok(())
 }
 
+// 批量写入检索投影，保持与单对象 index_in_tx 相同的单调版本更新语义。
+pub async fn index_batch_in_tx(tx: &mut AppTx<'_>, space: &str, objects: &[&Value]) -> Result<()> {
+    if objects.is_empty() {
+        return Ok(());
+    }
+    let mut rows = Vec::with_capacity(objects.len());
+    for object in objects {
+        rows.push((
+            object["id"].as_str(),
+            crate::types::epoch(object["version"].as_str().unwrap_or("0"))?,
+            *object,
+        ));
+    }
+    for chunk in rows.chunks(32) {
+        let mut sql = sqlx::QueryBuilder::<sqlx::MySql>::new(
+            "INSERT INTO retrieval_documents(object_id,space_id,version,body) ",
+        );
+        sql.push_values(chunk, |mut b, (id, version, object)| {
+            b.push_bind(*id)
+                .push_bind(space)
+                .push_bind(*version)
+                .push_bind(sqlx::types::Json(*object));
+        });
+        sql.push(
+            " ON DUPLICATE KEY UPDATE body=IF(version<=VALUES(version),VALUES(body),body),version=GREATEST(version,VALUES(version)),indexed_at=UTC_TIMESTAMP(3)",
+        );
+        sql.build().execute(tx.connection()).await?;
+    }
+    Ok(())
+}
+
+fn can_prefilter_json_body(terms: &[String]) -> bool {
+    !terms.iter().take(24).any(|term| {
+        term.chars().any(|c| {
+            matches!(c, '"' | '\\' | '/' | '：')
+                || c.is_whitespace()
+                || c.is_control()
+                || !(c.is_ascii()
+                    || ('\u{3000}'..='\u{9FFF}').contains(&c)
+                    || ('\u{F900}'..='\u{FAFF}').contains(&c)
+                    || ('\u{FF00}'..='\u{FFEF}').contains(&c))
+        })
+    })
+}
+
+fn escape_icu_regex(term: &str) -> String {
+    let mut out = String::with_capacity(term.len() + 4);
+    for ch in term.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '+' | '*' | '?' | '^' | '$' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn escape_like_pattern(term: &str) -> String {
+    let mut out = String::with_capacity(term.len() + 4);
+    out.push('%');
+    for ch in term.chars() {
+        if matches!(ch, '!' | '%' | '_') {
+            out.push('!');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
+}
+
+fn prefilter_regex_pattern(terms: &[String]) -> String {
+    terms
+        .iter()
+        .take(24)
+        .map(|term| escape_icu_regex(term))
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
 // 仅从本 owner 的投影推导规范窗口，保留投影独有名称/别名；不跨读正式知识表。
 // consumed 是本来源相关性结果中的原始位置，quota 在合并去重之前限制响应行数。
-// entry_rows保持物化，避免MySQL合并多次引用时使业务域相关JSON_TABLE条件丢行。
+// matched_ids 仅扫描名称、类型、条目标签与有效正文（跳过冗长 source_facts/suggestion），
+// 对含 query_example 结构或非空 statements 的对象无条件放行；entry_rows 保持物化。
 #[allow(clippy::too_many_arguments)]
 pub async fn content_candidates_scoped_in_tx(
     tx: &mut AppTx<'_>,
@@ -25,32 +107,43 @@ pub async fn content_candidates_scoped_in_tx(
     if quota == 0 || terms.is_empty() || allowed.is_some_and(|ids| ids.is_empty()) {
         return Ok(vec![]);
     }
+    let query_terms: Vec<&String> = terms.iter().take(24).collect();
+    let prefilter = can_prefilter_json_body(terms);
     let mut sql = sqlx::QueryBuilder::<sqlx::MySql>::new(
         "WITH entry_rows AS (SELECT r.object_id AS id,r.version, \
          CASE WHEN JSON_TYPE(JSON_EXTRACT(r.body,'$.name'))='STRING' \
               THEN JSON_UNQUOTE(JSON_EXTRACT(r.body,'$.name')) ELSE '' END AS name, \
          CASE WHEN JSON_TYPE(JSON_EXTRACT(r.body,'$.kind'))='STRING' \
               THEN JSON_UNQUOTE(JSON_EXTRACT(r.body,'$.kind')) ELSE '' END AS kind, \
-         JSON_EXTRACT(j.e,'$.entry_id') AS entry_id, \
-         JSON_EXTRACT(j.e,'$.path') AS path, \
-         CASE WHEN JSON_UNQUOTE(JSON_EXTRACT(r.body,'$.kind'))='document' THEN JSON_EXTRACT(j.e,'$.suggestion.statements') \
-              WHEN JSON_TYPE(JSON_EXTRACT(j.e,'$.human_override'))='OBJECT' THEN JSON_EXTRACT(j.e,'$.human_override.statements') \
-              WHEN JSON_TYPE(JSON_EXTRACT(j.e,'$.suggestion.value'))='STRING' THEN JSON_EXTRACT(j.e,'$.suggestion.statements') \
-              ELSE JSON_EXTRACT(j.e,'$.source_facts.statements') END AS statements, \
-         CASE WHEN JSON_TYPE(JSON_EXTRACT(j.e,'$.label'))='STRING' \
-              THEN JSON_UNQUOTE(JSON_EXTRACT(j.e,'$.label')) ELSE '' END AS label, \
-         COALESCE(JSON_UNQUOTE(JSON_EXTRACT(j.e,'$.effective_structure.kind'))='query_example',FALSE) AS is_query_example, \
-         CASE WHEN JSON_TYPE(JSON_EXTRACT(j.e,'$.effective_structure.applicable_question'))='STRING' \
-              THEN JSON_UNQUOTE(JSON_EXTRACT(j.e,'$.effective_structure.applicable_question')) ELSE '' END AS question, \
-         CASE WHEN JSON_TYPE(JSON_EXTRACT(j.e,'$.effective_structure.parameters'))='ARRAY' \
-              THEN JSON_EXTRACT(j.e,'$.effective_structure.parameters') ELSE JSON_ARRAY() END AS parameters, \
-         JSON_UNQUOTE(JSON_EXTRACT(j.e,'$.effective_value')) AS text \
+         j.entry_id,j.path, \
+         CASE WHEN JSON_UNQUOTE(JSON_EXTRACT(r.body,'$.kind'))='document' THEN j.sugg_stmts \
+              WHEN JSON_TYPE(j.human_override)='OBJECT' THEN j.human_stmts \
+              WHEN JSON_TYPE(j.sugg_val)='STRING' THEN j.sugg_stmts \
+              ELSE j.src_stmts END AS statements, \
+         CASE WHEN JSON_TYPE(j.label)='STRING' THEN JSON_UNQUOTE(j.label) ELSE '' END AS label, \
+         COALESCE(JSON_UNQUOTE(j.eff_kind)='query_example',FALSE) AS is_query_example, \
+         CASE WHEN JSON_TYPE(j.eff_q)='STRING' THEN JSON_UNQUOTE(j.eff_q) ELSE '' END AS question, \
+         CASE WHEN JSON_TYPE(j.eff_params)='ARRAY' THEN j.eff_params ELSE JSON_ARRAY() END AS parameters, \
+         JSON_UNQUOTE(j.eff_val) AS text \
          FROM retrieval_documents AS r FORCE INDEX(PRIMARY), \
-         JSON_TABLE(r.body,'$.entries[*]' COLUMNS(e JSON PATH '$')) AS j \
+         JSON_TABLE(r.body,'$.entries[*]' COLUMNS(\
+           entry_id JSON PATH '$.entry_id',\
+           path JSON PATH '$.path',\
+           label JSON PATH '$.label',\
+           human_override JSON PATH '$.human_override',\
+           sugg_val JSON PATH '$.suggestion.value',\
+           sugg_stmts JSON PATH '$.suggestion.statements',\
+           human_stmts JSON PATH '$.human_override.statements',\
+           src_stmts JSON PATH '$.source_facts.statements',\
+           eff_kind JSON PATH '$.effective_structure.kind',\
+           eff_q JSON PATH '$.effective_structure.applicable_question',\
+           eff_params JSON PATH '$.effective_structure.parameters',\
+           eff_val JSON PATH '$.effective_value'\
+         )) AS j \
          WHERE r.space_id=",
     );
     sql.push_bind(space)
-        .push(" AND JSON_UNQUOTE(JSON_EXTRACT(r.body,'$.state'))='enabled'");
+        .push(" AND JSON_UNQUOTE(JSON_EXTRACT(r.body,'$.state'))='enabled' AND JSON_TYPE(j.eff_val)='STRING' AND BINARY COALESCE(JSON_UNQUOTE(j.path),'') NOT IN ('ddl','etl')");
     if let Some(ids) = allowed {
         sql.push(" AND r.object_id IN (");
         let mut keys = sql.separated(",");
@@ -59,6 +152,42 @@ pub async fn content_candidates_scoped_in_tx(
         }
         sql.push(")");
     }
+    if prefilter {
+        let haystack = "CONCAT(\
+            COALESCE(JSON_UNQUOTE(JSON_EXTRACT(r.body,'$.name')),''),' ',\
+            COALESCE(JSON_UNQUOTE(JSON_EXTRACT(r.body,'$.kind')),''),' ',\
+            COALESCE(CAST(JSON_EXTRACT(r.body,'$.entries[*].label') AS CHAR CHARACTER SET utf8mb4),''),' ',\
+            COALESCE(CAST(JSON_EXTRACT(r.body,'$.entries[*].effective_value') AS CHAR CHARACTER SET utf8mb4),''))";
+        sql.push(
+            " AND (JSON_UNQUOTE(JSON_EXTRACT(r.body,'$.kind'))='query_example' \
+             OR JSON_CONTAINS(COALESCE(JSON_EXTRACT(r.body,'$.entries[*].effective_structure.kind'),JSON_ARRAY()),'\"query_example\"') \
+             OR JSON_EXTRACT(r.body,'$.entries[*].*.statements[0]') IS NOT NULL \
+             OR INSTR(LOWER(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(r.body,'$.name')),'')),",
+        )
+        .push_bind(query.to_lowercase())
+        .push(")>0 OR ");
+        if query_terms.len() == 1 {
+            let term = query_terms[0];
+            if !term.chars().any(|c| c.is_ascii_alphabetic()) {
+                sql.push("LOCATE(")
+                    .push_bind(term.clone())
+                    .push(",")
+                    .push(haystack)
+                    .push(" COLLATE utf8mb4_bin)>0)");
+            } else {
+                sql.push(haystack)
+                    .push(" LIKE ")
+                    .push_bind(escape_like_pattern(term))
+                    .push(" ESCAPE '!')");
+            }
+        } else {
+            sql.push("REGEXP_LIKE(")
+                .push(haystack)
+                .push(",")
+                .push_bind(prefilter_regex_pattern(terms))
+                .push(",'i'))");
+        }
+    }
     scope.push_constraints(
         &mut sql,
         "r.object_id",
@@ -66,18 +195,20 @@ pub async fn content_candidates_scoped_in_tx(
         "r.body",
     );
     sql.push(
-        " AND JSON_TYPE(JSON_EXTRACT(j.e,'$.effective_value'))='STRING' \
-         AND BINARY COALESCE(JSON_UNQUOTE(JSON_EXTRACT(j.e,'$.path')),'') NOT IN ('ddl','etl')), \
-         statement_rows AS (SELECT /*+ NO_MERGE(entry_rows) */ entry_rows.*,s.i,JSON_EXTRACT(s.value,'$.statement_id') AS statement_id, \
+        "), stmt_entries AS (SELECT /*+ NO_MERGE(entry_rows) */ entry_rows.* FROM entry_rows \
+           WHERE entry_rows.statements IS NOT NULL AND JSON_TYPE(entry_rows.statements)='ARRAY' AND JSON_LENGTH(entry_rows.statements)>0",
+    );
+    if !include_document_statements {
+        sql.push(" AND entry_rows.kind<>'document'");
+    }
+    sql.push(
+        "), statement_rows AS (SELECT /*+ NO_MERGE(stmt_entries) */ stmt_entries.*,s.i,JSON_EXTRACT(s.value,'$.statement_id') AS statement_id, \
            CONCAT(JSON_UNQUOTE(JSON_EXTRACT(s.value,'$.text')), \
              IF(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(s.value,'$.scope_text')),'')='', '', \
                CONCAT(CHAR(10 USING utf8mb4),JSON_UNQUOTE(JSON_EXTRACT(s.value,'$.scope_text'))))) AS statement_text \
-           FROM entry_rows,JSON_TABLE(CAST(COALESCE(statements,JSON_ARRAY()) AS JSON),'$[*]' \
+           FROM stmt_entries,JSON_TABLE(CAST(COALESCE(stmt_entries.statements,JSON_ARRAY()) AS JSON),'$[*]' \
              COLUMNS(i FOR ORDINALITY,value JSON PATH '$')) s",
     );
-    if !include_document_statements {
-        sql.push(" WHERE entry_rows.kind<>'document'");
-    }
     sql.push(
         "), \
          mapped_statements AS (SELECT statement_rows.*, \

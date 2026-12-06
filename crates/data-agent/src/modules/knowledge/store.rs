@@ -1,3 +1,6 @@
+#[path = "storage/batch_seed/store.rs"]
+mod batch_seed;
+pub use batch_seed::{ownership_heads_in_tx, seed_in_tx, seed_with_platform_bodies_in_tx};
 #[path = "storage/documents/store.rs"]
 mod documents;
 use documents::validate_document_metadata;
@@ -7,6 +10,9 @@ mod entry_read;
 pub use entry_read::{
     read_entries_in_tx, read_entry_page_in_tx, read_support_content_in_tx, read_supports_in_tx,
 };
+#[path = "storage/entry_read/batch/store.rs"]
+mod entry_read_batch;
+pub use entry_read_batch::{BatchEntryRequest, BatchEntryResult, read_entries_batch_in_tx};
 #[path = "storage/source_read/store.rs"]
 mod source_read;
 pub use source_read::{
@@ -31,11 +37,11 @@ pub use proposals::{apply_proposal_in_tx, proposal_in_tx, proposals_in_tx, propo
 mod index_jobs;
 pub use index_jobs::{
     bound_index_embedding_in_tx, bound_source_index_embedding_in_tx, claim_index_batch_in_tx,
-    claim_source_index_in_tx, finish_index_in_tx, freeze_index_embedding_in_tx,
-    freeze_source_index_embedding_in_tx, index_coverage_in_tx, index_progress_in_tx,
-    index_rebuild_receipt_in_tx, platform_source_index_progress_in_tx, rebuild_index_in_tx,
-    rebuild_source_index_in_tx, register_source_index_target_in_tx, renew_source_index_lease_in_tx,
-    source_index_heads_in_tx,
+    claim_source_index_in_tx, finish_index_in_tx, finish_lexical_index_batch_in_tx,
+    freeze_index_embedding_in_tx, freeze_source_index_embedding_in_tx, index_coverage_in_tx,
+    index_progress_in_tx, index_rebuild_receipt_in_tx, platform_source_index_progress_in_tx,
+    rebuild_index_in_tx, rebuild_source_index_in_tx, register_source_index_target_in_tx,
+    renew_source_index_lease_in_tx, source_index_heads_in_tx,
 };
 #[path = "storage/catalog_search/store.rs"]
 mod catalog_search;
@@ -49,11 +55,12 @@ pub use catalog_search::{
 #[path = "storage/catalog_bindings/store.rs"]
 mod catalog_bindings;
 pub use catalog_bindings::{
-    current_versions_in_tx, read_selected_structure_in_tx, read_structure_refs_in_tx,
-    retire_source_objects_in_tx,
+    current_versions_in_tx, read_selected_structure_in_tx, read_selected_structures_batch_in_tx,
+    read_structure_refs_in_tx, retire_source_objects_in_tx,
 };
 pub(super) use catalog_bindings::{
     field_binding_source_in_tx, original_table_ddl_in_tx, read_table_binding_in_tx,
+    read_table_bindings_batch_in_tx,
 };
 
 use crate::{
@@ -347,32 +354,6 @@ async fn persist_object(
         .execute(tx.connection())
         .await?;
     Ok(())
-}
-// 返回实际新建的对象（已按保存路径投影）；调用方据此执行保存后组合（指纹补记/扇出）。
-pub async fn seed_in_tx(
-    tx: &mut AppTx<'_>,
-    ctx: &AccessContext,
-    catalog: &Value,
-) -> Result<Vec<Value>> {
-    let mut created = Vec::new();
-    for v in catalog["objects"]
-        .as_array()
-        .ok_or(Error::new("invalid_input"))?
-    {
-        if sqlx::query("SELECT id FROM knowledge_objects WHERE id=?")
-            .bind(v["id"].as_str())
-            .fetch_optional(tx.connection())
-            .await?
-            .is_none()
-        {
-            persist(tx, ctx, v, &["*"]).await?;
-            let mut saved = v.clone();
-            super::structure::project_object(&mut saved);
-            super::preparation::project_object(&mut saved);
-            created.push(saved);
-        }
-    }
-    Ok(created)
 }
 pub async fn list_in_tx(
     tx: &mut AppTx<'_>,

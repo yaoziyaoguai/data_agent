@@ -58,12 +58,86 @@ pub struct StageReads {
 // 链路；候选级失效（对象换代/来源不可读）返回None按无效候选跳过并占名额，基础
 // 设施错误整体传播。窄读按候选元信息版本钉住，范围已在候选SQL与allowed集上核过。
 #[allow(clippy::too_many_arguments)]
+async fn finalize_selected_object_in_tx(
+    tx: &mut AppTx<'_>,
+    ctx: &AccessContext,
+    id: &str,
+    version: u64,
+    mut located: Value,
+    mut object: Value,
+    scope: &KnowledgeSearchScope,
+    tx_cache: &mut SemanticTxCache,
+) -> Result<Option<Value>> {
+    // SQL候选不传正文hash；owner已按同版位置读取，展示只使用这份核验后的正文。
+    if located["matches"][0]["content_hash"].is_null() {
+        located["matches"][0]["content_hash"] =
+            json!(fingerprint(&object["entries"][0]["effective_value"]));
+    }
+    retrieval::attach_matches(&ctx.space_id, &mut object, &located)?;
+    let mut object = semantic_object_cached_in_tx(tx, ctx, object, tx_cache).await?;
+    if let Some(anchor) = &scope.anchor
+        && object["id"] != *anchor
+        && !object["related_ids"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|id| id == anchor))
+    {
+        // 仅直接id/related_ids关联免检；结构关联（对象自带结构与登记引用同一
+        // 来源）一律核当前性：matches_anchor的结构命中不带版本，不能作为准入。
+        let anchor_scope = KnowledgeSearchScope {
+            anchor: Some(anchor.clone()),
+            ..Default::default()
+        };
+        let references = knowledge::read_structure_refs_in_tx(tx, ctx, id, version).await?;
+        if !anchor_scope.matches(&references) {
+            return Ok(None);
+        }
+        // 关联准入按登记版本即anchor当前版本：同DDL升版不恢复旧结构关联，
+        // 须重新确认关联后才能再次进入范围（10-29 scope合同，非指纹语义）。
+        // anchor已撤时关联无当前版本可依，按分支惯例丢弃候选而非报错。
+        let anchor_head = match knowledge::read_meta_in_tx(tx, ctx, anchor, None).await {
+            Ok(meta) => meta,
+            Err(error) if matches!(error.code, "not_available") => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let anchor_current = anchor_head["version"]
+            .as_str()
+            .ok_or(Error::new("invalid_evidence"))?;
+        let registered_at_current = references["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|entry| knowledge::table_dependencies(&entry["effective_structure"]))
+            .any(|reference| {
+                reference["object_id"].as_str() == Some(anchor.as_str())
+                    && reference["version"].as_str() == Some(anchor_current)
+            });
+        if !registered_at_current {
+            return Ok(None);
+        }
+        let mut dependencies =
+            current_structure_refs_cached_in_tx(tx, ctx, &references, tx_cache).await?;
+        dependencies.extend(knowledge::semantic_dependencies(&references));
+        let checked = match checked_refs_cached_in_tx(tx, ctx, &json!(dependencies), tx_cache).await
+        {
+            Ok(references) => references,
+            Err(error) if matches!(error.code, "stale_knowledge" | "not_available") => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        object["structure_dependencies"] = json!(checked);
+    }
+    Ok(Some(object))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn load_selected_in_tx(
     tx: &mut AppTx<'_>,
     ctx: &AccessContext,
     candidate: &Value,
     scope: &KnowledgeSearchScope,
     cache: &VerdictCache,
+    tx_cache: &mut SemanticTxCache,
 ) -> Result<Option<Value>> {
     let id = candidate["id"]
         .as_str()
@@ -80,7 +154,7 @@ pub(super) async fn load_selected_in_tx(
     else {
         return Ok(None);
     };
-    let mut object = match knowledge::read_entries_in_tx(
+    let object = match knowledge::read_entries_in_tx(
         tx,
         ctx,
         id,
@@ -142,64 +216,151 @@ pub(super) async fn load_selected_in_tx(
             Err(error) => return Err(error),
         }
     }
-    // SQL候选不传正文hash；owner已按同版位置读取，展示只使用这份核验后的正文。
-    if located["matches"][0]["content_hash"].is_null() {
-        located["matches"][0]["content_hash"] =
-            json!(fingerprint(&object["entries"][0]["effective_value"]));
+    finalize_selected_object_in_tx(tx, ctx, id, version, located, object, scope, tx_cache).await
+}
+
+// 批量窄读同一事务内的连续 k: 候选：满足完备映射且非陈述定位的条目经单次 SQL 合并窄读，
+// 再批量预取表 DDL 与依赖行后按原序完成语义装配；其余特殊条目回退逐条 load_selected_in_tx。
+pub(super) async fn load_selected_batch_in_tx(
+    tx: &mut AppTx<'_>,
+    ctx: &AccessContext,
+    candidates: &[&Value],
+    scope: &KnowledgeSearchScope,
+    cache: &VerdictCache,
+    tx_cache: &mut SemanticTxCache,
+) -> Result<Vec<Option<Value>>> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
     }
-    retrieval::attach_matches(&ctx.space_id, &mut object, &located)?;
-    let mut object = semantic_object_in_tx(tx, ctx, object).await?;
-    if let Some(anchor) = &scope.anchor
-        && object["id"] != *anchor
-        && !object["related_ids"]
-            .as_array()
-            .is_some_and(|ids| ids.iter().any(|id| id == anchor))
-    {
-        // 仅直接id/related_ids关联免检；结构关联（对象自带结构与登记引用同一
-        // 来源）一律核当前性：matches_anchor的结构命中不带版本，不能作为准入。
-        let anchor_scope = KnowledgeSearchScope {
-            anchor: Some(anchor.clone()),
-            ..Default::default()
+    struct FastSlot<'a> {
+        candidate_idx: usize,
+        req: knowledge::BatchEntryRequest<'a>,
+    }
+    let mut fast_slots: Vec<FastSlot<'_>> = Vec::with_capacity(candidates.len());
+    for (idx, candidate) in candidates.iter().enumerate() {
+        let Some(id) = candidate["id"].as_str() else {
+            continue;
         };
-        let references = knowledge::read_structure_refs_in_tx(tx, ctx, id, version).await?;
-        if !anchor_scope.matches(&references) {
-            return Ok(None);
-        }
-        // 关联准入按登记版本即anchor当前版本：同DDL升版不恢复旧结构关联，
-        // 须重新确认关联后才能再次进入范围（10-29 scope合同，非指纹语义）。
-        // anchor已撤时关联无当前版本可依，按分支惯例丢弃候选而非报错。
-        let anchor_head = match knowledge::read_meta_in_tx(tx, ctx, anchor, None).await {
-            Ok(meta) => meta,
-            Err(error) if matches!(error.code, "not_available") => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let anchor_current = anchor_head["version"]
+        let Ok(version) = candidate["version"]
             .as_str()
-            .ok_or(Error::new("invalid_evidence"))?;
-        let registered_at_current = references["entries"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .flat_map(|entry| knowledge::table_dependencies(&entry["effective_structure"]))
-            .any(|reference| {
-                reference["object_id"].as_str() == Some(anchor.as_str())
-                    && reference["version"].as_str() == Some(anchor_current)
-            });
-        if !registered_at_current {
-            return Ok(None);
-        }
-        let mut dependencies = current_structure_refs_in_tx(tx, ctx, &references).await?;
-        dependencies.extend(knowledge::semantic_dependencies(&references));
-        let checked = match checked_refs_in_tx(tx, ctx, &json!(dependencies), None, false).await {
-            Ok(references) => references,
-            Err(error) if matches!(error.code, "stale_knowledge" | "not_available") => {
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
+            .ok_or(Error::new("invalid_input"))
+            .and_then(epoch)
+        else {
+            continue;
         };
-        object["structure_dependencies"] = json!(checked);
+        if !cache.complete.contains(&(id.to_owned(), version)) {
+            continue;
+        }
+        let Some(location) = candidate["matches"]
+            .as_array()
+            .and_then(|hits| hits.first())
+        else {
+            continue;
+        };
+        if !location["statement_id"].is_null() {
+            continue;
+        }
+        let (Some(entry_id), Some(path), Some(offset), Some(length)) = (
+            location["entry_id"].as_str(),
+            location["path"].as_str(),
+            location["offset"].as_u64(),
+            location["length"].as_u64(),
+        ) else {
+            continue;
+        };
+        if matches!(path, "ddl" | "etl")
+            || length == 0
+            || length > crate::types::KNOWLEDGE_WINDOW as u64
+        {
+            continue;
+        }
+        if !location["statement_offset"].is_null()
+            && location["statement_offset"].as_u64() != Some(offset)
+        {
+            continue;
+        }
+        fast_slots.push(FastSlot {
+            candidate_idx: idx,
+            req: knowledge::BatchEntryRequest {
+                object_id: id,
+                version,
+                record: retrieval::knowledge_record(candidate),
+                entry_id,
+                path,
+                offset,
+                length,
+                content_hash: location["content_hash"].as_str(),
+            },
+        });
     }
-    Ok(Some(object))
+
+    let mut batch_results: Vec<Option<knowledge::BatchEntryResult>> =
+        (0..candidates.len()).map(|_| None).collect();
+    if !fast_slots.is_empty() {
+        let req_values: Vec<knowledge::BatchEntryRequest<'_>> = fast_slots
+            .iter()
+            .map(|slot| knowledge::BatchEntryRequest {
+                object_id: slot.req.object_id,
+                version: slot.req.version,
+                record: slot.req.record,
+                entry_id: slot.req.entry_id,
+                path: slot.req.path,
+                offset: slot.req.offset,
+                length: slot.req.length,
+                content_hash: slot.req.content_hash,
+            })
+            .collect();
+        let fetched = knowledge::read_entries_batch_in_tx(tx, ctx, &req_values, scope).await?;
+        let hit_refs: Vec<&Value> = fetched
+            .iter()
+            .filter_map(|item| match item {
+                knowledge::BatchEntryResult::Hit(obj) => Some(obj),
+                _ => None,
+            })
+            .collect();
+        if !hit_refs.is_empty() {
+            tx_cache.bindings.prefetch_in_tx(tx, ctx, &hit_refs).await?;
+            tx_cache.prefetch_checked_table_ddls_in_tx(tx, ctx).await?;
+        }
+        for (slot, result) in fast_slots.into_iter().zip(fetched) {
+            batch_results[slot.candidate_idx] = Some(result);
+        }
+    }
+
+    let mut output = Vec::with_capacity(candidates.len());
+    for (idx, candidate) in candidates.iter().enumerate() {
+        match batch_results[idx].take() {
+            Some(knowledge::BatchEntryResult::Hit(object)) => {
+                let id = candidate["id"]
+                    .as_str()
+                    .ok_or(Error::new("invalid_input"))?;
+                let version = epoch(
+                    candidate["version"]
+                        .as_str()
+                        .ok_or(Error::new("invalid_input"))?,
+                )?;
+                let mut located = (*candidate).clone();
+                if let Some(location) = located["matches"]
+                    .as_array_mut()
+                    .and_then(|hits| hits.first_mut())
+                    && location["statement_offset"].is_null()
+                {
+                    location["statement_offset"] = location["offset"].clone();
+                }
+                output.push(
+                    finalize_selected_object_in_tx(
+                        tx, ctx, id, version, located, object, scope, tx_cache,
+                    )
+                    .await?,
+                );
+            }
+            Some(knowledge::BatchEntryResult::Miss) => output.push(None),
+            Some(knowledge::BatchEntryResult::Fallback) | None => {
+                output.push(load_selected_in_tx(tx, ctx, candidate, scope, cache, tx_cache).await?);
+            }
+        }
+    }
+    Ok(output)
 }
 
 // 通道输入序去重后的候选身份（05接续C）：SQL后备（BM25不可用时）与向量两路
@@ -279,7 +440,7 @@ pub(super) async fn ranked_candidates_in_tx(
         })
         .filter(|owner| !cache.complete.contains(owner) && owner_seen.insert(owner.clone()))
         .collect();
-    for chunk in owners.chunks(50) {
+    for chunk in owners.chunks(200) {
         cache
             .complete
             .extend(knowledge::dependency_index::complete_members_in_tx(tx, chunk).await?);
@@ -292,11 +453,9 @@ pub(super) async fn ranked_candidates_in_tx(
             pending.push(owner.clone());
         }
     }
-    for chunk in pending.chunks(50) {
+    for chunk in pending.chunks(200) {
         let roots: Vec<_> = chunk.to_vec();
-        let verdict =
-            crate::use_cases::dependency_validation::walk_required_in_tx(tx, &ctx.space_id, &roots)
-                .await?;
+        let verdict = walk_required_batch_in_tx(tx, &ctx.space_id, &roots).await?;
         if verdict.stale.is_empty() {
             for root in &roots {
                 cache.stale.insert(root.0.clone(), false);
@@ -306,12 +465,8 @@ pub(super) async fn ranked_candidates_in_tx(
         // stale条目的owner可能是链路中间成员而非候选根；组内有stale时逐根
         // 定位归属，无stale的组无需逐根往返。
         for root in roots {
-            let single = crate::use_cases::dependency_validation::walk_required_in_tx(
-                tx,
-                &ctx.space_id,
-                std::slice::from_ref(&root),
-            )
-            .await?;
+            let single =
+                walk_required_batch_in_tx(tx, &ctx.space_id, std::slice::from_ref(&root)).await?;
             cache.stale.insert(root.0, !single.stale.is_empty());
         }
     }

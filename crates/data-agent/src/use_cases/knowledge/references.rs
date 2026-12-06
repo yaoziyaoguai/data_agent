@@ -45,13 +45,357 @@ pub(in crate::use_cases) async fn check_refs_for_task_in_tx(
         .map(|_| ())
 }
 
-pub(super) async fn current_structure_refs_in_tx(
+// 单只读事务内共享的语义绑定与引用核验缓存，随事务提交即丢弃，不跨请求保存状态。
+#[derive(Default)]
+pub(super) struct SemanticTxCache {
+    pub(super) bindings: knowledge::TableBindingTxCache,
+    checked_refs: std::collections::HashMap<String, std::result::Result<Vec<Value>, &'static str>>,
+    structure_refs: std::collections::HashMap<(String, u64), Value>,
+}
+
+impl SemanticTxCache {
+    // 对已预取的底层表 DDL 引用做一次批量结构核验与依赖游走，消除多表字段命中时的 N 次逐表往返。
+    pub(super) async fn prefetch_checked_table_ddls_in_tx(
+        &mut self,
+        tx: &mut AppTx<'_>,
+        ctx: &AccessContext,
+    ) -> Result<()> {
+        let mut requests = Vec::new();
+        let mut cache_keys = Vec::new();
+        for (table_id, version) in self.bindings.cached_table_versions() {
+            let ref_list =
+                json!([{"object_id": table_id, "version": version.to_string(), "path": "ddl"}]);
+            let key = crate::types::fingerprint(&ref_list);
+            if self.checked_refs.contains_key(&key) {
+                continue;
+            }
+            requests.push((table_id, version, "ddl".to_owned()));
+            cache_keys.push(key);
+        }
+        if requests.is_empty() {
+            return Ok(());
+        }
+        let fetched = knowledge::read_selected_structures_batch_in_tx(tx, ctx, &requests).await?;
+        let mut valid_items = Vec::new();
+        let mut selections = Vec::new();
+        for ((key, (table_id, version, _)), item) in
+            cache_keys.into_iter().zip(requests).zip(fetched)
+        {
+            match item {
+                Ok(v) => {
+                    let Some(entry_path) = v["entries"]
+                        .as_array()
+                        .filter(|entries| entries.len() == 1)
+                        .and_then(|entries| entries[0]["path"].as_str())
+                        .map(str::to_owned)
+                    else {
+                        continue;
+                    };
+                    if v["mapping_state"] != "complete"
+                        || !v["entries"][0]["effective_structure"].is_null()
+                        || !knowledge::semantic_dependencies(&v).is_empty()
+                    {
+                        continue;
+                    }
+                    selections.push(knowledge::dependency_index::DependencySelection {
+                        object_id: table_id.clone(),
+                        version,
+                        path: entry_path.clone(),
+                    });
+                    valid_items.push((
+                        key,
+                        json!({"object_id": table_id, "version": version.to_string(), "path": entry_path}),
+                    ));
+                }
+                Err(code) if matches!(code, "stale_knowledge" | "not_available") => {
+                    self.checked_refs.insert(key, Err(code));
+                }
+                Err(_) => {}
+            }
+        }
+        if selections.is_empty() {
+            return Ok(());
+        }
+        let verdict = walk_selected_required_batch_in_tx(tx, &ctx.space_id, &selections).await?;
+        if verdict.stale.is_empty() {
+            for (key, reference) in valid_items {
+                self.checked_refs.insert(key, Ok(vec![reference]));
+            }
+        }
+        Ok(())
+    }
+}
+
+// 批量层序依赖游走：与 dependency_validation::walk_selected_required_in_tx 语义完全等价，
+// 每层先去重再批量 resolve_selections_exact_in_tx，消除多字段指向同表时的数十次逐条往返。
+pub(in crate::use_cases) async fn walk_required_batch_in_tx(
+    tx: &mut AppTx<'_>,
+    space: &str,
+    roots: &[(String, u64)],
+) -> Result<crate::use_cases::dependency_validation::DependencyVerdict> {
+    let selections: Vec<_> = roots
+        .iter()
+        .cloned()
+        .map(knowledge::dependency_index::DependencySelection::from)
+        .collect();
+    walk_selected_required_batch_in_tx(tx, space, &selections).await
+}
+
+pub(in crate::use_cases) async fn walk_selected_required_batch_in_tx(
+    tx: &mut AppTx<'_>,
+    space: &str,
+    roots: &[knowledge::dependency_index::DependencySelection],
+) -> Result<crate::use_cases::dependency_validation::DependencyVerdict> {
+    use crate::use_cases::dependency_validation::{DependencyVerdict, StaleDependency};
+    use knowledge::dependency_index::{
+        DependencyRow, DependencySelection, complete_selections_in_tx, content_fingerprint,
+        resolve_selections_exact_in_tx, selected_dependencies_in_tx,
+    };
+    use std::collections::{HashMap, HashSet};
+
+    if roots.len() > 200 {
+        return Err(Error::new("payload_limit"));
+    }
+    let mut verdict = DependencyVerdict::default();
+    let mut visited: HashSet<DependencySelection> = roots.iter().cloned().collect();
+    let mut bodies: HashMap<(String, String), Option<Value>> = HashMap::new();
+    let mut frontier = roots.to_vec();
+    while !frontier.is_empty() {
+        let mut mapped = Vec::new();
+        for chunk in frontier.chunks(200) {
+            let known = complete_selections_in_tx(tx, chunk).await?;
+            for owner in chunk {
+                if known.contains(owner) {
+                    mapped.push(owner.clone());
+                } else {
+                    verdict
+                        .unknown
+                        .push((owner.object_id.clone(), owner.version));
+                }
+            }
+        }
+        let mut rows: Vec<DependencyRow> = Vec::new();
+        for chunk in mapped.chunks(200) {
+            rows.extend(selected_dependencies_in_tx(tx, chunk, Some("required")).await?);
+        }
+        let mut platform_ids = Vec::new();
+        let mut object_ids = Vec::new();
+        for row in &rows {
+            match row.target_kind.as_str() {
+                "platform" => platform_ids.push(row.target_id.clone()),
+                _ => object_ids.push(row.target_id.clone()),
+            }
+        }
+        platform_ids.sort();
+        platform_ids.dedup();
+        object_ids.sort();
+        object_ids.dedup();
+        let mut current: HashMap<(String, String), Option<u64>> = HashMap::new();
+        for (id, version) in ingestion::source_versions_in_tx(tx, space, &platform_ids).await? {
+            current.insert(("platform".to_owned(), id), Some(version));
+        }
+        for (id, version) in knowledge::enabled_versions_in_tx(tx, &object_ids).await? {
+            current.insert(("object".to_owned(), id), Some(version));
+        }
+        let mut to_resolve: Vec<DependencySelection> = Vec::new();
+        let mut to_resolve_seen: HashSet<DependencySelection> = HashSet::new();
+        let mut raw_next: Vec<DependencySelection> = Vec::new();
+        for row in rows {
+            if row.target_id == row.owner_id && row.target_kind == "document" {
+                continue;
+            }
+            let kind = if row.target_kind == "platform" {
+                "platform"
+            } else {
+                "object"
+            };
+            let live = current
+                .get(&(kind.to_owned(), row.target_id.clone()))
+                .cloned()
+                .flatten();
+            let mut valid = live == Some(row.target_revision);
+            if !valid && !row.target_fingerprint.is_empty() {
+                let cache_key = (kind.to_owned(), row.target_id.clone());
+                let body = if let Some(cached) = bodies.get(&cache_key) {
+                    cached.clone()
+                } else {
+                    let loaded = if kind == "platform" {
+                        ingestion::current_source_body_in_tx(tx, space, &row.target_id)
+                            .await?
+                            .map(Value::String)
+                    } else {
+                        knowledge::enabled_body_in_tx(tx, &row.target_id).await?
+                    };
+                    bodies.insert(cache_key, loaded.clone());
+                    loaded
+                };
+                if let Some(body) = body {
+                    valid = content_fingerprint(&row.target_kind, &body, &row.target_path)
+                        == row.target_fingerprint;
+                }
+            }
+            if !valid {
+                verdict.stale.push(StaleDependency {
+                    owner_id: row.owner_id,
+                    entry_path: row.entry_path,
+                    target_kind: row.target_kind,
+                    target_id: row.target_id,
+                    registered_revision: row.target_revision,
+                    current_revision: live,
+                });
+            } else if row.target_kind == "knowledge" {
+                let selected = DependencySelection {
+                    object_id: row.target_id,
+                    version: row.target_revision,
+                    path: row.target_path,
+                };
+                if to_resolve_seen.insert(selected.clone()) {
+                    to_resolve.push(selected.clone());
+                }
+                raw_next.push(selected);
+            }
+        }
+        let mut next = Vec::new();
+        if !to_resolve.is_empty() {
+            let resolved_list = resolve_selections_exact_in_tx(tx, &to_resolve).await?;
+            let resolved_map: HashMap<DependencySelection, Option<DependencySelection>> =
+                to_resolve.into_iter().zip(resolved_list).collect();
+            for selected in raw_next {
+                match resolved_map.get(&selected).and_then(Option::as_ref) {
+                    Some(target) => {
+                        if visited.insert(target.clone()) {
+                            next.push(target.clone());
+                        }
+                    }
+                    None => verdict.unknown.push((selected.object_id, selected.version)),
+                }
+            }
+        }
+        frontier = next;
+    }
+    Ok(verdict)
+}
+
+pub(super) async fn current_structure_refs_cached_in_tx(
     tx: &mut AppTx<'_>,
     ctx: &AccessContext,
     object: &Value,
+    tx_cache: &mut SemanticTxCache,
 ) -> Result<Vec<Value>> {
-    let (object, bindings) = table_bindings_in_tx(tx, ctx, object).await?;
-    proven_structure_refs_in_tx(tx, ctx, &object, bindings).await
+    let object = if object["kind"] == "metric"
+        && object["entries"]
+            .as_array()
+            .is_some_and(|entries| entries.len() == 1 && entries[0]["path"] == "sql")
+    {
+        let id = object["id"]
+            .as_str()
+            .ok_or(Error::new("invalid_evidence"))?;
+        let version = epoch(object["version"].as_str().unwrap_or(""))?;
+        let key = (id.to_owned(), version);
+        let value = if let Some(cached) = tx_cache.structure_refs.get(&key) {
+            cached.clone()
+        } else {
+            let loaded = knowledge::read_structure_refs_in_tx(tx, ctx, id, version).await?;
+            tx_cache.structure_refs.insert(key, loaded.clone());
+            loaded
+        };
+        std::borrow::Cow::Owned(value)
+    } else {
+        std::borrow::Cow::Borrowed(object)
+    };
+    let mut bindings =
+        knowledge::read_current_bindings_cached_in_tx(tx, ctx, &object, &mut tx_cache.bindings)
+            .await
+            .map_err(|error| match error.code {
+                "not_available" => Error::new("stale_knowledge"),
+                _ => error,
+            })?;
+    for binding in &mut bindings {
+        if !binding.fingerprint.is_empty() {
+            continue;
+        }
+        let fact = binding
+            .original_source
+            .as_ref()
+            .ok_or(Error::new("stale_knowledge"))?;
+        let source = crate::use_cases::knowledge_sources::read_in_tx(
+            tx,
+            ctx,
+            fact["source_id"]
+                .as_str()
+                .ok_or(Error::new("stale_knowledge"))?,
+            Some(epoch(fact["version"].as_str().unwrap_or(""))?),
+        )
+        .await?;
+        knowledge::prove_original_binding(binding, &source)?;
+    }
+    knowledge::validate_current_bindings_cached_in_tx(
+        tx,
+        ctx,
+        &object,
+        &bindings,
+        &tx_cache.bindings,
+    )
+    .await
+}
+
+pub(super) async fn checked_refs_cached_in_tx(
+    tx: &mut AppTx<'_>,
+    ctx: &AccessContext,
+    refs: &Value,
+    tx_cache: &mut SemanticTxCache,
+) -> Result<Vec<Value>> {
+    let key = crate::types::fingerprint(refs);
+    if let Some(cached) = tx_cache.checked_refs.get(&key) {
+        return match cached {
+            Ok(references) => Ok(references.clone()),
+            Err(code) => Err(Error::new(code)),
+        };
+    }
+    // 关系/案例可能包含多条已各自预核过的底表 DDL 引用，全部命中单条缓存时按原序去重合并。
+    if let Some(items) = refs.as_array()
+        && items.len() > 1
+    {
+        let mut all_hit = true;
+        let mut merged = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for item in items {
+            let item_key = crate::types::fingerprint(&json!([item]));
+            match tx_cache.checked_refs.get(&item_key) {
+                Some(Ok(sub_refs)) => {
+                    for reference in sub_refs {
+                        if seen.insert(crate::types::fingerprint(reference)) {
+                            merged.push(reference.clone());
+                        }
+                    }
+                }
+                Some(Err(code)) => {
+                    let code: &'static str = code;
+                    tx_cache.checked_refs.insert(key, Err(code));
+                    return Err(Error::new(code));
+                }
+                None => {
+                    all_hit = false;
+                    break;
+                }
+            }
+        }
+        if all_hit {
+            tx_cache.checked_refs.insert(key, Ok(merged.clone()));
+            return Ok(merged);
+        }
+    }
+    match checked_refs_in_tx(tx, ctx, refs, None, false).await {
+        Ok(references) => {
+            tx_cache.checked_refs.insert(key, Ok(references.clone()));
+            Ok(references)
+        }
+        Err(error) if matches!(error.code, "stale_knowledge" | "not_available") => {
+            tx_cache.checked_refs.insert(key, Err(error.code));
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 // 依赖表读不到（停用、删除、撤权）只在这里返回stale_knowledge；绑定是否仍对当前

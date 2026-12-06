@@ -17,13 +17,28 @@ use tokio::{
     task::JoinSet,
 };
 
-// 空闲退避阶梯：连续无任务时从100ms放缓到2s；一轮处理了任务立即复位。
+// 后台维护任务空闲退避阶梯：连续无任务时从100ms放缓到2s；一轮处理了任务立即复位。
 const BACKOFF_STEPS_MS: [u64; 5] = [100, 250, 500, 1000, 2000];
+// 交互任务（对话交付、查询执行）两段式退避：起步15ms，前~9秒保持<=45ms保证低首响，长空闲平滑退避至250ms。
+const INTERACTIVE_WARM_STEPS_MS: [u64; 6] = [15, 15, 20, 25, 35, 45];
 fn backoff_delay(consecutive_idle: u32) -> Duration {
-    Duration::from_millis(BACKOFF_STEPS_MS[(consecutive_idle.min(4)) as usize])
+    Duration::from_millis(
+        BACKOFF_STEPS_MS[(consecutive_idle as usize).min(BACKOFF_STEPS_MS.len() - 1)],
+    )
 }
 fn interactive_delay(consecutive_idle: u32) -> Duration {
-    backoff_delay(consecutive_idle.min(2))
+    let ms = if (consecutive_idle as usize) < INTERACTIVE_WARM_STEPS_MS.len() {
+        INTERACTIVE_WARM_STEPS_MS[consecutive_idle as usize]
+    } else if consecutive_idle < 200 {
+        45
+    } else if consecutive_idle < 260 {
+        80
+    } else if consecutive_idle < 320 {
+        150
+    } else {
+        250
+    };
+    Duration::from_millis(ms)
 }
 
 // 合成验收钩子：按阶段注入一次临时存储故障（claim/context/renew/defer/defer_lease/fail），
@@ -209,6 +224,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let client = reqwest::Client::builder()
         .no_proxy()
+        .tcp_nodelay(true)
+        .pool_idle_timeout(Duration::from_secs(90))
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .build()?;
@@ -577,5 +594,22 @@ mod tests {
     fn business_unavailability_is_not_a_transient_storage_fault() {
         assert!(!is_transient(&Error::new("unavailable")));
         assert!(is_transient(&Error::transient_storage()));
+    }
+
+    #[test]
+    fn interactive_backoff_stays_responsive_while_background_relaxes() {
+        assert_eq!(interactive_delay(0), Duration::from_millis(15));
+        assert_eq!(interactive_delay(1), Duration::from_millis(15));
+        assert_eq!(interactive_delay(2), Duration::from_millis(20));
+        assert_eq!(interactive_delay(3), Duration::from_millis(25));
+        assert_eq!(interactive_delay(4), Duration::from_millis(35));
+        assert_eq!(interactive_delay(5), Duration::from_millis(45));
+        assert_eq!(interactive_delay(100), Duration::from_millis(45));
+        assert_eq!(interactive_delay(200), Duration::from_millis(80));
+        assert_eq!(interactive_delay(260), Duration::from_millis(150));
+        assert_eq!(interactive_delay(320), Duration::from_millis(250));
+        assert_eq!(backoff_delay(0), Duration::from_millis(100));
+        assert_eq!(backoff_delay(4), Duration::from_millis(2000));
+        assert_eq!(backoff_delay(100), Duration::from_millis(2000));
     }
 }

@@ -1,5 +1,16 @@
 use super::*;
 
+fn push_id_version_tuples(sql: &mut sqlx::QueryBuilder<sqlx::MySql>, pairs: &[(String, u64)]) {
+    let mut tuples = sql.separated(",");
+    for (object_id, version) in pairs {
+        tuples.push("(");
+        tuples.push_bind_unseparated(object_id.clone());
+        tuples.push_unseparated(",");
+        tuples.push_bind_unseparated(*version);
+        tuples.push_unseparated(")");
+    }
+}
+
 pub async fn claim_index_batch_in_tx(
     tx: &mut AppTx<'_>,
     ctx: &AccessContext,
@@ -13,22 +24,76 @@ pub async fn claim_index_batch_in_tx(
     // Embedding配置时仅领取已冻结配置的目标：新目标保持pending不空耗次数。
     let candidates=sqlx::query_scalar::<_,String>("SELECT DISTINCT k.id FROM knowledge_objects k JOIN knowledge_index_jobs j ON j.object_id=k.id AND j.target_kind='knowledge_entry' AND j.source_kind='' WHERE k.space_id=? AND (?=0 OR j.embedding_profile IS NOT NULL) AND ((j.version<k.version AND j.vector_state NOT IN ('indexed','bounded','superseded')) OR (j.version=k.version AND ((?=1 AND (j.vector_target IS NULL OR j.vector_target<>?)) OR (?=1 AND j.vector_state IN ('sending','unknown') AND j.vector_attempts>=3 AND j.lease_until<UTC_TIMESTAMP(3)) OR ((j.state='pending' OR (?=1 AND j.vector_state IN ('pending','sending','unknown'))) AND (j.lease_until IS NULL OR j.lease_until<UTC_TIMESTAMP(3)) AND j.vector_attempts<3)))) ORDER BY k.id LIMIT ?")
         .bind(&ctx.space_id).bind(require_frozen).bind(vector).bind(target).bind(vector).bind(vector).bind(if vector { 1_u32 } else { 64_u32 }).fetch_all(tx.connection()).await?;
-    let mut jobs = Vec::new();
-    for object_id in candidates {
-        let Some((space_id,current_version))=sqlx::query_as::<_,(String,u64)>("SELECT space_id,version FROM knowledge_objects WHERE id=? AND space_id=? FOR UPDATE SKIP LOCKED")
-            .bind(&object_id).bind(&ctx.space_id).fetch_optional(tx.connection()).await? else {continue;};
-        let mut versions=sqlx::query_scalar::<_,u64>("SELECT version FROM knowledge_index_jobs WHERE target_kind='knowledge_entry' AND source_kind='' AND object_id=? AND version<? AND vector_state NOT IN ('indexed','bounded','superseded') ORDER BY version LIMIT 64")
-            .bind(&object_id).bind(current_version).fetch_all(tx.connection()).await?;
-        versions.push(current_version);
-        for version in versions {
-            let Some(row)=sqlx::query("SELECT state,vector_state,vector_attempts,vector_target,lease_epoch,lease_until IS NULL OR lease_until<UTC_TIMESTAMP(3) AS available FROM knowledge_index_jobs WHERE target_kind='knowledge_entry' AND source_kind='' AND object_id=? AND version=? FOR UPDATE SKIP LOCKED")
-                .bind(&object_id).bind(version).fetch_optional(tx.connection()).await? else {continue;};
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    // 批量按对象主键升序加锁并同次取回正文，保持“先对象后作业、主键有序、SKIP LOCKED”不变量。
+    let mut obj_sql = sqlx::QueryBuilder::<sqlx::MySql>::new(
+        "SELECT id,space_id,version,body FROM knowledge_objects WHERE space_id=",
+    );
+    obj_sql.push_bind(&ctx.space_id).push(" AND id IN (");
+    let mut ids = obj_sql.separated(",");
+    for object_id in &candidates {
+        ids.push_bind(object_id);
+    }
+    obj_sql.push(") ORDER BY id FOR UPDATE SKIP LOCKED");
+    let locked_objects: Vec<(String, String, u64, sqlx::types::Json<Value>)> =
+        obj_sql.build_query_as().fetch_all(tx.connection()).await?;
+    if locked_objects.is_empty() {
+        return Ok(Vec::new());
+    }
+    // 批量按 (object_id, version) 主键升序加锁对应作业行，只覆盖当前版本与未收敛旧版本。
+    let mut job_sql = sqlx::QueryBuilder::<sqlx::MySql>::new(
+        "SELECT object_id,version,state,vector_state,vector_attempts,vector_target,lease_epoch,\
+         lease_until IS NULL OR lease_until<UTC_TIMESTAMP(3) AS available \
+         FROM knowledge_index_jobs WHERE target_kind='knowledge_entry' AND source_kind='' \
+         AND object_id IN (",
+    );
+    let mut job_ids = job_sql.separated(",");
+    for (object_id, _, _, _) in &locked_objects {
+        job_ids.push_bind(object_id);
+    }
+    job_sql.push(
+        ") AND (vector_state NOT IN ('indexed','bounded','superseded') OR (object_id,version) IN (",
+    );
+    let current_pairs: Vec<(String, u64)> = locked_objects
+        .iter()
+        .map(|(id, _, version, _)| (id.clone(), *version))
+        .collect();
+    push_id_version_tuples(&mut job_sql, &current_pairs);
+    job_sql.push(")) ORDER BY object_id,version FOR UPDATE SKIP LOCKED");
+    let locked_jobs = job_sql.build().fetch_all(tx.connection()).await?;
+    let mut jobs_by_object: std::collections::HashMap<String, Vec<sqlx::mysql::MySqlRow>> =
+        std::collections::HashMap::with_capacity(locked_objects.len());
+    for row in locked_jobs {
+        let object_id: String = row.get("object_id");
+        jobs_by_object.entry(object_id).or_default().push(row);
+    }
+
+    let mut superseded_keys: Vec<(String, u64)> = Vec::new();
+    let mut reset_target_keys: Vec<(String, u64)> = Vec::new();
+    let mut failed_keys: Vec<(String, u64)> = Vec::new();
+    let mut claimed_keys: Vec<(String, u64)> = Vec::new();
+    let mut jobs = Vec::with_capacity(locked_objects.len());
+
+    for (object_id, space_id, current_version, current_body) in locked_objects {
+        let Some(rows) = jobs_by_object.remove(&object_id) else {
+            continue;
+        };
+        let mut stale_seen = 0usize;
+        for row in rows {
+            let version: u64 = row.get("version");
             let mut vector_state: String = row.get("vector_state");
             if version < current_version {
-                if !matches!(vector_state.as_str(), "indexed" | "bounded" | "superseded") {
-                    sqlx::query("UPDATE knowledge_index_jobs SET state='indexed',vector_state='superseded' WHERE target_kind='knowledge_entry' AND source_kind='' AND object_id=? AND version=?")
-                        .bind(&object_id).bind(version).execute(tx.connection()).await?;
+                if !matches!(vector_state.as_str(), "indexed" | "bounded" | "superseded")
+                    && stale_seen < 64
+                {
+                    stale_seen += 1;
+                    superseded_keys.push((object_id.clone(), version));
                 }
+                continue;
+            }
+            if version != current_version {
                 continue;
             }
             let mut attempts: u32 = row.get("vector_attempts");
@@ -36,8 +101,7 @@ pub async fn claim_index_batch_in_tx(
             let mut available: bool = row.get("available");
             let previous_target: Option<String> = row.get("vector_target");
             if vector && (previous_target.is_none() || previous_target.as_deref() != target) {
-                sqlx::query("UPDATE knowledge_index_jobs SET vector_state='pending',vector_attempts=0,vector_error=NULL,vector_receipt=NULL,lease_until=NULL,lease_epoch=lease_epoch+1,vector_target=? WHERE target_kind='knowledge_entry' AND source_kind='' AND object_id=? AND version=?")
-                    .bind(target).bind(&object_id).bind(version).execute(tx.connection()).await?;
+                reset_target_keys.push((object_id.clone(), version));
                 vector_state = "pending".into();
                 attempts = 0;
                 epoch += 1;
@@ -49,8 +113,7 @@ pub async fn claim_index_batch_in_tx(
                 && attempts >= 3
                 && matches!(vector_state.as_str(), "sending" | "unknown")
             {
-                sqlx::query("UPDATE knowledge_index_jobs SET vector_state='failed',vector_error='vector_receipt_unknown',lease_until=NULL,lease_epoch=lease_epoch+1 WHERE target_kind='knowledge_entry' AND source_kind='' AND object_id=? AND version=?")
-                    .bind(&object_id).bind(version).execute(tx.connection()).await?;
+                failed_keys.push((object_id.clone(), version));
                 continue;
             }
             let pending = row.get::<String, _>("state") == "pending"
@@ -59,19 +122,57 @@ pub async fn claim_index_batch_in_tx(
                 continue;
             }
             epoch += 1;
-            sqlx::query("UPDATE knowledge_index_jobs SET lease_epoch=?,lease_until=TIMESTAMPADD(SECOND,120,UTC_TIMESTAMP(3)),vector_state=IF(?=1,'sending',vector_state),vector_attempts=vector_attempts+? WHERE target_kind='knowledge_entry' AND source_kind='' AND object_id=? AND version=?")
-                .bind(epoch).bind(vector).bind(u32::from(vector)).bind(&object_id).bind(version).execute(tx.connection()).await?;
-            // 已持有对象行锁；按同修订读取current，不能沿用候选快照里的旧正文。
-            let object = sqlx::query_scalar::<_, sqlx::types::Json<Value>>(
-                "SELECT body FROM knowledge_objects WHERE id=? AND version=? FOR SHARE",
-            )
-            .bind(&object_id)
-            .bind(version)
-            .fetch_one(tx.connection())
-            .await?
-            .0;
-            jobs.push(json!({"space_id":space_id,"object_id":object_id,"job_version":version.to_string(),"lease_epoch":epoch.to_string(),"object":object}));
+            claimed_keys.push((object_id.clone(), version));
+            jobs.push(json!({"space_id":space_id,"object_id":object_id,"job_version":version.to_string(),"lease_epoch":epoch.to_string(),"object":current_body.0.clone()}));
         }
+    }
+
+    for (keys, set_clause) in [
+        (
+            &superseded_keys,
+            "state='indexed',vector_state='superseded'",
+        ),
+        (
+            &failed_keys,
+            "vector_state='failed',vector_error='vector_receipt_unknown',lease_until=NULL,lease_epoch=lease_epoch+1",
+        ),
+    ] {
+        for chunk in keys.chunks(100) {
+            let mut sql =
+                sqlx::QueryBuilder::<sqlx::MySql>::new("UPDATE knowledge_index_jobs SET ");
+            sql.push(set_clause).push(
+                " WHERE target_kind='knowledge_entry' AND source_kind='' AND (object_id,version) IN (",
+            );
+            push_id_version_tuples(&mut sql, chunk);
+            sql.push(")");
+            sql.build().execute(tx.connection()).await?;
+        }
+    }
+    if !reset_target_keys.is_empty() {
+        let mut sql = sqlx::QueryBuilder::<sqlx::MySql>::new(
+            "UPDATE knowledge_index_jobs SET vector_state='pending',vector_attempts=0,vector_error=NULL,\
+             vector_receipt=NULL,lease_until=NULL,lease_epoch=lease_epoch+1,vector_target=",
+        );
+        sql.push_bind(target).push(
+            " WHERE target_kind='knowledge_entry' AND source_kind='' AND (object_id,version) IN (",
+        );
+        push_id_version_tuples(&mut sql, &reset_target_keys);
+        sql.push(")");
+        sql.build().execute(tx.connection()).await?;
+    }
+    for chunk in claimed_keys.chunks(100) {
+        let mut sql = sqlx::QueryBuilder::<sqlx::MySql>::new(
+            "UPDATE knowledge_index_jobs SET lease_epoch=lease_epoch+1,\
+             lease_until=TIMESTAMPADD(SECOND,120,UTC_TIMESTAMP(3)),\
+             vector_state=IF(",
+        );
+        sql.push_bind(vector)
+            .push("=1,'sending',vector_state),vector_attempts=vector_attempts+")
+            .push_bind(u32::from(vector))
+            .push(" WHERE target_kind='knowledge_entry' AND source_kind='' AND (object_id,version) IN (");
+        push_id_version_tuples(&mut sql, chunk);
+        sql.push(")");
+        sql.build().execute(tx.connection()).await?;
     }
     Ok(jobs)
 }
@@ -411,6 +512,36 @@ pub async fn finish_index_in_tx(
         .execute(tx.connection()).await?;
     if changed.rows_affected() != 1 {
         return Err(Error::new("lease_lost"));
+    }
+    Ok(())
+}
+
+// 纯词法批次收尾：同一事务批量确认全部已领取知识条目的租约代次并置 indexed，
+// 若任一条目失租则整体返回 lease_lost 回滚，与逐条 finish_index_in_tx 语义等价。
+pub async fn finish_lexical_index_batch_in_tx(tx: &mut AppTx<'_>, jobs: &[Value]) -> Result<()> {
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    for chunk in jobs.chunks(100) {
+        let mut sql = sqlx::QueryBuilder::<sqlx::MySql>::new(
+            "UPDATE knowledge_index_jobs SET state='indexed',vector_error=NULL,vector_receipt=NULL,lease_until=NULL \
+             WHERE target_kind='knowledge_entry' AND source_kind='' AND (object_id,version,lease_epoch) IN (",
+        );
+        let mut tuples = sql.separated(",");
+        for job in chunk {
+            tuples.push("(");
+            tuples.push_bind_unseparated(job["object_id"].as_str());
+            tuples.push_unseparated(",");
+            tuples.push_bind_unseparated(epoch(job["job_version"].as_str().unwrap_or("0"))?);
+            tuples.push_unseparated(",");
+            tuples.push_bind_unseparated(epoch(job["lease_epoch"].as_str().unwrap_or("0"))?);
+            tuples.push_unseparated(")");
+        }
+        sql.push(")");
+        let changed = sql.build().execute(tx.connection()).await?;
+        if changed.rows_affected() != chunk.len() as u64 {
+            return Err(Error::new("lease_lost"));
+        }
     }
     Ok(())
 }
