@@ -7,8 +7,16 @@ import { randomUUID } from 'node:crypto';
 
 const directory=resolve(fileURLToPath(new URL('../../../.local/pi-sessions/',import.meta.url)));
 const entryTypes=new Set(['message','model_change','thinking_level_change','usage','compaction','custom','custom_message','branch_summary','label','session_info','context_edit']);
+// 记录已完成权限校验与目录项 fsync 的日志路径；后续追加只需 fsync 文件本体即可保证内容落盘。
+const syncedJournalPaths = new Set<string>();
 
 function privateDirectory() {
+  try {
+    const stat = lstatSync(directory);
+    if (stat.isDirectory() && !stat.isSymbolicLink() && (stat.mode & 0o777) === 0o700) return directory;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
   mkdirSync(directory,{recursive:true,mode:0o700});
   const stat=lstatSync(directory);
   if(!stat.isDirectory()||stat.isSymbolicLink())throw new Error('checkpoint_storage_invalid');
@@ -37,14 +45,14 @@ function openJournal(cwd:string,file:string,sessionId:string,leaf:string|null) {
   const stat=lstatSync(path);
   if(!stat.isFile()||stat.isSymbolicLink())throw new Error('checkpoint_storage_invalid');
   const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW);
-  let lineCount: number;
+  let lineCount = 0;
   try {
     const text=new TextDecoder('utf-8',{fatal:true}).decode(readFileSync(fd));
     if(!text.endsWith('\n'))throw new Error('checkpoint_storage_invalid');
-    const lines=text.slice(0,-1).split('\n');
+    const firstNewline = text.indexOf('\n');
     // SDK 会跳过坏行并升级旧头部；先锁定持久格式，再核对它实际加载的条目数。
-    validateEntries([JSON.parse(lines[0])],sessionId);
-    lineCount=lines.length;
+    validateEntries([JSON.parse(text.slice(0, firstNewline))],sessionId);
+    for (let pos = firstNewline; pos !== -1; pos = text.indexOf('\n', pos + 1)) lineCount++;
   }catch(error){
     if(error instanceof SyntaxError||error instanceof TypeError)throw new Error('checkpoint_storage_invalid');
     throw error;
@@ -56,12 +64,17 @@ function openJournal(cwd:string,file:string,sessionId:string,leaf:string|null) {
   if(leaf===null)manager.resetLeaf();else manager.branch(leaf);
   return {manager,entries:verified};
 }
-function syncJournal(path:string) {
-  chmodSync(path,0o600);
+function syncJournal(path:string, syncDirectory = false) {
+  const firstSync = syncDirectory || !syncedJournalPaths.has(path);
+  if (firstSync) chmodSync(path,0o600);
   const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW);
   try{fsyncSync(fd);}finally{closeSync(fd);}
-  const root=openSync(dirname(path),constants.O_RDONLY);
-  try{fsyncSync(root);}finally{closeSync(root);}
+  if (firstSync) {
+    const root=openSync(dirname(path),constants.O_RDONLY);
+    try{fsyncSync(root);}finally{closeSync(root);}
+    if (syncedJournalPaths.size >= 256) syncedJournalPaths.clear();
+    syncedJournalPaths.add(path);
+  }
 }
 export function createStoredSession(cwd:string) {
   return SessionManager.create(cwd,privateDirectory());
@@ -76,14 +89,14 @@ export function importStoredSession(cwd:string,entries:unknown[],leaf:string|nul
     const temporary=path+'.'+randomUUID();
     try {
       writeFileSync(temporary,valid.map(entry=>JSON.stringify(entry)).join('\n')+'\n',{flag:'wx',mode:0o600});
-      syncJournal(temporary);
+      syncJournal(temporary, true);
       try{linkSync(temporary,path);}catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;}
     }finally{if(existsSync(temporary))unlinkSync(temporary);}
   }
   const {manager,entries:existing}=openJournal(cwd,file,sessionId,leaf);
   const byId=new Map(existing.map(entry=>[entry.id,entry]));
   if(valid.some(entry=>!isDeepStrictEqual(byId.get(entry.id),entry)))throw new Error('checkpoint_conflict');
-  syncJournal(path);
+  syncJournal(path, true);
   return manager;
 }
 export function storedReference(manager:SessionManager,verifyPersisted=false) {

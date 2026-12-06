@@ -1,6 +1,8 @@
 """合成 SQLite 数据平台：持久提交查证、只读编译、结果分页及取消。"""
 import argparse
+from collections import OrderedDict
 import contextlib
+import copy
 from datetime import datetime
 import hashlib
 import hmac
@@ -14,6 +16,7 @@ import tempfile
 import threading
 import time
 from urllib.request import ProxyHandler, Request, build_opener
+import weakref
 
 ROOT = Path(__file__).resolve().parents[2]
 ALLOWED_FUNCTIONS = {
@@ -63,14 +66,43 @@ def source_fingerprint(hashes):
     return hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
 
 
+_ROW_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False, default=lambda blob: {'bytes': blob.hex()}).encode
+
+
+def file_stat(path):
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+def read_json_with_stat(path):
+    """原子获取文件句柄的 stat 与 JSON 内容，避免读后 stat 竞态。"""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return None, None
+    try:
+        st = os.fstat(fd)
+        stat_key = (st.st_mtime_ns, st.st_size, st.st_ino)
+        with os.fdopen(fd, 'r', encoding='utf-8') as handle:
+            fd = -1
+            return stat_key, json.load(handle)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def database_fingerprint(db):
     # 未标记的旧库只有在结构和全部业务行均与重建结果相同时，才可认领当前来源。
     objects = db.execute("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name").fetchall()
     contents = {}
+    encode_row = _ROW_JSON_ENCODER
     for kind, name, _, _ in objects:
         if kind == 'table':
             rows = db.execute('SELECT * FROM "' + name.replace('"', '""') + '"').fetchall()
-            contents[name] = sorted(json.dumps(row, ensure_ascii=False, default=lambda blob: {'bytes': blob.hex()}) for row in rows)
+            contents[name] = sorted(encode_row(row) for row in rows)
     return hashlib.sha256(json.dumps({'objects': objects, 'rows': contents}, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
@@ -139,14 +171,25 @@ class ReadGuard:
             return sqlite3.SQLITE_OK if (second or '').lower() in ALLOWED_FUNCTIONS else sqlite3.SQLITE_DENY
         return sqlite3.SQLITE_OK if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_RECURSIVE) else sqlite3.SQLITE_DENY
 
+def _close_connections(ledger_db, ro_connections):
+    for conn in (*ro_connections, ledger_db):
+        if conn is not None:
+            with contextlib.suppress(sqlite3.Error):
+                conn.close()
+
+
 class Platform:
     def __init__(self, directory, source_directory=None):
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.business=directory/'business.sqlite'; self.ledger=directory/'submissions.sqlite'
+        self.business = directory / 'business.sqlite'
+        self.ledger = directory / 'submissions.sqlite'
         self.source_directory = Path(source_directory or os.environ.get('DATA_AGENT_SYNTHETIC_SOURCE_DIRECTORY', ROOT / 'docs/sources'))
         self.manifest_file = directory / 'source-manifest.json'
         self.source_snapshot = directory / 'source-snapshot'
+        stats_before = self._stat_sources()
         self.documents = source_documents(self.source_directory)
+        stats_after = self._stat_sources()
+        self._source_stats = stats_before if stats_before is not None and stats_before == stats_after else None
         metadata = json.loads(self.documents['knowledge-manifest.json'])
         snapshot_exclusive = metadata.get('snapshot_exclusive')
         if not isinstance(snapshot_exclusive, str):
@@ -163,7 +206,7 @@ class Platform:
                 or self.platform_version.startswith('0') or len(self.platform_version) > 16):
             raise ValueError('invalid synthetic platform version')
         self.prepare_sources()
-        with sqlite3.connect(f'file:{self.business}?mode=ro', uri=True) as db:
+        with contextlib.closing(sqlite3.connect(f'file:{self.business}?mode=ro', uri=True)) as db:
             self.allowed_tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
         self.etl_nodes = {}
         for node in metadata.get('etl_nodes', []):
@@ -180,15 +223,64 @@ class Platform:
             if len(targets) == 1:
                 target = next(iter(targets))
                 self.etl_nodes[target] = {'id':'build-' + target.replace('_','-'), 'sql':self.documents['etl.sql'], 'upstream_ids':self.upstream_ids}
-        with sqlite3.connect(self.ledger) as db:
-            db.execute('CREATE TABLE IF NOT EXISTS submissions(id TEXT PRIMARY KEY,owner TEXT,fp TEXT,payload TEXT,state TEXT,result TEXT,ready_at REAL,expires_at REAL,cancel TEXT DEFAULT "none")')
-            if 'diagnostic' not in {column[1] for column in db.execute('PRAGMA table_info(submissions)')}:
-                db.execute('ALTER TABLE submissions ADD COLUMN diagnostic TEXT')
-        self.delay=float(os.environ.get('DATA_AGENT_QUERY_DELAY_SECONDS','0.5'))
-        self.ttl=float(os.environ.get('DATA_AGENT_RESULT_TTL_SECONDS','86400'))
-        self.unknown=os.environ.get('DATA_AGENT_MOCK_SUBMIT_UNKNOWN')=='1'
-        self.catalog_file=directory/'catalog.json'
+        self._lock = threading.Lock()
+        self._cache_lock = threading.Lock()
+        self._local = threading.local()
+        self._ro_connections = []
+        self._permissions_cache = None
+        self._catalog_cache = None
+        self._result_cache = OrderedDict()
+        self._ledger_db = sqlite3.connect(self.ledger, check_same_thread=False, timeout=5.0)
+        self._ledger_db.row_factory = sqlite3.Row
+        self._finalizer = weakref.finalize(self, _close_connections, self._ledger_db, self._ro_connections)
+        with self._ledger_db:
+            self._ledger_db.execute('CREATE TABLE IF NOT EXISTS submissions(id TEXT PRIMARY KEY,owner TEXT,fp TEXT,payload TEXT,state TEXT,result TEXT,ready_at REAL,expires_at REAL,cancel TEXT DEFAULT "none")')
+            if 'diagnostic' not in {column[1] for column in self._ledger_db.execute('PRAGMA table_info(submissions)')}:
+                self._ledger_db.execute('ALTER TABLE submissions ADD COLUMN diagnostic TEXT')
+        self.delay = float(os.environ.get('DATA_AGENT_QUERY_DELAY_SECONDS', '0.5'))
+        self.ttl = float(os.environ.get('DATA_AGENT_RESULT_TTL_SECONDS', '86400'))
+        self.unknown = os.environ.get('DATA_AGENT_MOCK_SUBMIT_UNKNOWN') == '1'
+        self.catalog_file = directory / 'catalog.json'
+        self.permissions_file = directory / 'permissions.json'
         self.identities = set(json.loads(os.environ.get('DATA_AGENT_DEV_IDENTITIES', '{}')).values())
+
+    def close(self):
+        self._finalizer()
+
+    def _stat_sources(self):
+        stats = []
+        for name in SOURCE_FILES:
+            key = file_stat(self.source_directory / name)
+            if key is None:
+                return None
+            stats.append(key)
+        return tuple(stats)
+
+    def _business_connections(self):
+        pair = getattr(self._local, 'business_pair', None)
+        if pair is None:
+            # 禁用语句缓存以保证每次 EXPLAIN 与执行均触发 prepare 与 ReadGuard；
+            # 探针连接与被守卫查询连接严格分离，不共用同一连接。
+            db = sqlite3.connect(f'file:{self.business}?mode=ro', uri=True, cached_statements=0, check_same_thread=False)
+            probe = sqlite3.connect(f'file:{self.business}?mode=ro', uri=True, cached_statements=0, check_same_thread=False)
+            pair = (db, probe)
+            self._local.business_pair = pair
+            with self._cache_lock:
+                self._ro_connections.extend(pair)
+        return pair
+
+    def _parse_result(self, qid, raw):
+        if raw is None:
+            return None
+        cached = self._result_cache.get(qid)
+        if cached is not None and cached[0] == raw:
+            self._result_cache.move_to_end(qid)
+            return cached[1]
+        parsed = json.loads(raw)
+        self._result_cache[qid] = (raw, parsed)
+        if len(self._result_cache) > 64:
+            self._result_cache.popitem(last=False)
+        return parsed
 
     def prepare_sources(self):
         if self.manifest_file.exists():
@@ -197,9 +289,9 @@ class Platform:
                 if set(manifest.get('files', {})) == set(BUSINESS_SOURCE_FILES):
                     # 同源升级只补冻结元信息；独立重建核对，业务库与原结果账本保持原字节。
                     core_hashes = {name: self.hashes[name] for name in BUSINESS_SOURCE_FILES}
-                    with sqlite3.connect(f'file:{self.business}?mode=ro', uri=True) as db:
+                    with contextlib.closing(sqlite3.connect(f'file:{self.business}?mode=ro', uri=True)) as db:
                         actual = database_fingerprint(db)
-                    with sqlite3.connect(':memory:') as expected:
+                    with contextlib.closing(sqlite3.connect(':memory:')) as expected:
                         upstream = build_business(expected, self.documents)
                         expected_fingerprint = database_fingerprint(expected)
                     if (manifest.get('schema_version') != 1
@@ -216,7 +308,7 @@ class Platform:
                     self.persist_source_manifest(actual)
                     return
                 snapshot_hashes = source_hashes(source_documents(self.source_snapshot))
-                with sqlite3.connect(f'file:{self.business}?mode=ro', uri=True) as db:
+                with contextlib.closing(sqlite3.connect(f'file:{self.business}?mode=ro', uri=True)) as db:
                     actual = database_fingerprint(db)
                 if (manifest['schema_version'] != 1
                         or manifest['source_fingerprint'] != self.source_fingerprint
@@ -232,20 +324,25 @@ class Platform:
             except (KeyError, ValueError, OSError, sqlite3.Error) as error:
                 raise SourceVersionConflict('来源标记或快照无法核验；请使用新的运行目录，保留旧业务库。') from error
 
-        with sqlite3.connect(':memory:') as expected:
-            self.upstream_ids = build_business(expected, self.documents)
-            expected_fingerprint = database_fingerprint(expected)
         if self.business.exists():
-            with sqlite3.connect(f'file:{self.business}?mode=ro', uri=True) as actual:
+            with contextlib.closing(sqlite3.connect(':memory:')) as expected:
+                self.upstream_ids = build_business(expected, self.documents)
+                expected_fingerprint = database_fingerprint(expected)
+            with contextlib.closing(sqlite3.connect(f'file:{self.business}?mode=ro', uri=True)) as actual:
                 if database_fingerprint(actual) != expected_fingerprint:
                     raise SourceVersionConflict('未标记的旧业务库与当前来源不一致；请使用新的运行目录，旧库与查询账本保持原状。')
         else:
-            # 失败或中断的建库不发布成可查询的 business.sqlite。
+            # 失败或中断的建库不发布成可查询的 business.sqlite；未发布临时库单次构建并直接计算指纹。
             handle, temporary = tempfile.mkstemp(prefix='business-', suffix='.sqlite', dir=self.business.parent)
             os.close(handle)
             try:
-                with sqlite3.connect(temporary) as db:
-                    build_business(db, self.documents)
+                with contextlib.closing(sqlite3.connect(temporary)) as db:
+                    db.execute('PRAGMA synchronous = OFF')
+                    db.execute('PRAGMA temp_store = MEMORY')
+                    self.upstream_ids = build_business(db, self.documents)
+                    expected_fingerprint = database_fingerprint(db)
+                    db.commit()
+                    db.execute('PRAGMA synchronous = FULL')
                 os.replace(temporary, self.business)
             finally:
                 Path(temporary).unlink(missing_ok=True)
@@ -265,70 +362,157 @@ class Platform:
         os.replace(temporary, self.manifest_file)
 
     def require_sources(self):
+        current_stats = self._stat_sources()
+        if current_stats is not None and current_stats == self._source_stats:
+            return
         try:
             unchanged = source_hashes(source_documents(self.source_directory)) == self.hashes
         except (OSError, UnicodeError):
             unchanged = False
         if not unchanged:
             raise SourceVersionConflict('来源文件已变化；当前实例暂停目录读取和新查询，请使用新的运行目录。旧查询仍可查证和读取。')
+        self._source_stats = current_stats
 
-    def catalog(self,payload):
+    def _catalog_state(self):
+        stat_key = file_stat(self.catalog_file)
+        cached = self._catalog_cache
+        if cached is not None and cached[0] == stat_key:
+            return cached[1]
+        with self._cache_lock:
+            cached = self._catalog_cache
+            if cached is not None and cached[0] == stat_key:
+                return cached[1]
+            actual_key, catalog = read_json_with_stat(self.catalog_file)
+            if actual_key is None:
+                tables = []
+                with contextlib.closing(sqlite3.connect(f'file:{self.business}?mode=ro', uri=True)) as db:
+                    for name, ddl in db.execute("SELECT name,sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"):
+                        columns = [{'id': column[1], 'name': column[1], 'data_type': column[2] or 'TEXT',
+                                    'nullable': not bool(column[3] or column[5]), 'comment': ''}
+                                   for column in db.execute('PRAGMA table_info("' + name.replace('"', '""') + '")')]
+                        node = self.etl_nodes.get(name)
+                        tables.append({'id': name, 'name': name, 'platform_version': self.platform_version,
+                                       'maintainer_id': 'alice', 'comment': '', 'ddl': ddl, 'columns': columns, 'node': node})
+                catalog = {'source_namespace': 'synthetic-sqlite', 'tables': tables}
+                by_id = dict.fromkeys(self.allowed_tables)
+                has_file = False
+            else:
+                by_id = {table['id']: table['name'] for table in catalog['tables']}
+                has_file = True
+            by_id_keys = frozenset(by_id)
+            entry = {
+                'has_file': has_file,
+                'catalog': catalog,
+                'namespace': catalog['source_namespace'],
+                'by_id': by_id,
+                'by_id_keys': by_id_keys,
+                'valid_tables': by_id_keys | self.allowed_tables,
+                'snapshot': None,
+                'table_sizes': None,
+            }
+            self._catalog_cache = (actual_key, entry)
+            return entry
+
+    def catalog(self, payload):
         self.require_sources()
-        limit=payload.get('limit',50)
-        if type(limit) is not int or not 1<=limit<=50: raise ValueError('invalid_input')
-        if self.catalog_file.exists():
-            catalog=json.loads(self.catalog_file.read_text())
+        limit = payload.get('limit', 50)
+        if type(limit) is not int or not 1 <= limit <= 50:
+            raise ValueError('invalid_input')
+        state = self._catalog_state()
+        catalog = state['catalog']
+        snapshot = state['snapshot']
+        if snapshot is None:
+            computed = hashlib.sha256(json.dumps({'catalog': catalog, 'source_fingerprint': self.source_fingerprint}, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+            with self._cache_lock:
+                if state['snapshot'] is None:
+                    state['snapshot'] = computed
+                snapshot = state['snapshot']
+        if payload.get('snapshot_id') not in (None, snapshot):
+            raise ValueError('version_conflict')
+        cursor = payload.get('cursor')
+        if cursor is None:
+            offset = 0
+        elif isinstance(cursor, str) and cursor.startswith(snapshot + ':') and cursor[len(snapshot) + 1:].isdigit():
+            offset = int(cursor[len(snapshot) + 1:])
         else:
-            tables=[]
-            with sqlite3.connect(f'file:{self.business}?mode=ro',uri=True) as db:
-                for name,ddl in db.execute("SELECT name,sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"):
-                    columns=[{'id':column[1],'name':column[1],'data_type':column[2] or 'TEXT','nullable':not bool(column[3] or column[5]),'comment':''} for column in db.execute('PRAGMA table_info("'+name.replace('"','""')+'")')]
-                    node=self.etl_nodes.get(name)
-                    tables.append({'id':name,'name':name,'platform_version':self.platform_version,'maintainer_id':'alice','comment':'','ddl':ddl,'columns':columns,'node':node})
-            catalog={'source_namespace':'synthetic-sqlite','tables':tables}
-        snapshot=hashlib.sha256(json.dumps({'catalog':catalog,'source_fingerprint':self.source_fingerprint},sort_keys=True,ensure_ascii=False).encode()).hexdigest()
-        if payload.get('snapshot_id') not in (None,snapshot): raise ValueError('version_conflict')
-        cursor=payload.get('cursor')
-        if cursor is None: offset=0
-        elif isinstance(cursor,str) and cursor.startswith(snapshot+':') and cursor[len(snapshot)+1:].isdigit(): offset=int(cursor[len(snapshot)+1:])
-        else: raise ValueError('invalid_input')
-        tables=catalog['tables']
-        if offset>len(tables): raise ValueError('invalid_input')
-        def reply(entries):
-            end=offset+len(entries)
-            return {'schema_version':1,'source_namespace':catalog['source_namespace'],'snapshot_id':snapshot,'tables':entries,'next_cursor':snapshot+':'+str(end) if end<len(tables) else None,'complete':end==len(tables),'authoritative':catalog.get('authoritative',True)}
-        page=[]
-        for table in tables[offset:offset+limit]:
-            size=len(json_bytes(table))
-            if size>SOURCE_JSON_BYTES_LIMIT:
-                raise CatalogPayloadLimit('来源',size,SOURCE_JSON_BYTES_LIMIT)
-            candidate=page+[table]
-            size=len(json_bytes(reply(candidate)))
-            if size>CATALOG_PAGE_BYTES_LIMIT:
-                if not page: raise CatalogPayloadLimit('页',size,CATALOG_PAGE_BYTES_LIMIT)
+            raise ValueError('invalid_input')
+        tables = catalog['tables']
+        total = len(tables)
+        if offset > total:
+            raise ValueError('invalid_input')
+        table_sizes = state['table_sizes']
+        if table_sizes is None:
+            with self._cache_lock:
+                if state['table_sizes'] is None:
+                    state['table_sizes'] = [None] * total
+                table_sizes = state['table_sizes']
+        source_namespace = catalog['source_namespace']
+        authoritative = catalog.get('authoritative', True)
+        def reply(entries, end):
+            return {
+                'schema_version': 1,
+                'source_namespace': source_namespace,
+                'snapshot_id': snapshot,
+                'tables': entries,
+                'next_cursor': snapshot + ':' + str(end) if end < total else None,
+                'complete': end == total,
+                'authoritative': authoritative,
+            }
+        page = []
+        tables_bytes = 0
+        for index in range(offset, min(total, offset + limit)):
+            size = table_sizes[index]
+            if size is None:
+                size = len(json_bytes(tables[index]))
+                table_sizes[index] = size
+            if size > SOURCE_JSON_BYTES_LIMIT:
+                raise CatalogPayloadLimit('来源', size, SOURCE_JSON_BYTES_LIMIT)
+            next_tables_bytes = tables_bytes + size + (1 if page else 0)
+            next_end = offset + len(page) + 1
+            page_size = len(json_bytes(reply([], next_end))) + next_tables_bytes
+            if page_size > CATALOG_PAGE_BYTES_LIMIT:
+                if not page:
+                    raise CatalogPayloadLimit('页', page_size, CATALOG_PAGE_BYTES_LIMIT)
                 break
-            page=candidate
-        return reply(page)
+            page.append(tables[index])
+            tables_bytes = next_tables_bytes
+        return reply(copy.deepcopy(page), offset + len(page))
+
     def compile(self, payload, denied_tables=()):
         self.require_sources()
-        sql=payload.get('sql',''); params=payload.get('parameters',{})
-        if not isinstance(sql,str) or not sql.strip() or len(sql)>24000 or not isinstance(params,dict):
-            return {'state':'rejected','reason':'invalid_input'}
+        sql = payload.get('sql', '')
+        params = payload.get('parameters', {})
+        if not isinstance(sql, str) or not sql.strip() or len(sql) > 24000 or not isinstance(params, dict):
+            return {'state': 'rejected', 'reason': 'invalid_input'}
         guard = None
         try:
-            with sqlite3.connect(f'file:{self.business}?mode=ro',uri=True) as db, \
-                    contextlib.closing(sqlite3.connect(f'file:{self.business}?mode=ro',uri=True)) as probe:
-                guard = ReadGuard(self.allowed_tables, probe, denied_tables)
-                db.set_authorizer(guard)
-                db.execute('EXPLAIN '+sql,params).fetchall()
-            return {'state':'passed','reason':None,'target_id':'synthetic-sqlite','target_version':self.platform_version,'dialect':'SQLite','read_only':True}
-        except (sqlite3.Error,ValueError,TypeError,OverflowError) as error:
+            db, probe = self._business_connections()
+            guard = ReadGuard(self.allowed_tables, probe, denied_tables)
+            db.set_authorizer(guard)
+            try:
+                db.execute('EXPLAIN ' + sql, params).fetchall()
+            finally:
+                db.set_authorizer(None)
+            return {'state': 'passed', 'reason': None, 'target_id': 'synthetic-sqlite', 'target_version': self.platform_version, 'dialect': 'SQLite', 'read_only': True}
+        except (sqlite3.Error, ValueError, TypeError, OverflowError) as error:
             if guard and guard.denied:
                 raise ValueError('forbidden') from error
-            return {'state':'rejected','reason':'sql_not_supported','diagnostic':sql_diagnostic(error),'target_id':'synthetic-sqlite','target_version':self.platform_version,'dialect':'SQLite','read_only':True}
+            return {'state': 'rejected', 'reason': 'sql_not_supported', 'diagnostic': sql_diagnostic(error), 'target_id': 'synthetic-sqlite', 'target_version': self.platform_version, 'dialect': 'SQLite', 'read_only': True}
+
     def permissions(self):
-        path = self.catalog_file.parent / 'permissions.json'
-        return json.loads(path.read_text()) if path.exists() else {}
+        stat_key = file_stat(self.permissions_file)
+        cached = self._permissions_cache
+        if cached is not None and cached[0] == stat_key:
+            return cached[1]
+        with self._cache_lock:
+            cached = self._permissions_cache
+            if cached is not None and cached[0] == stat_key:
+                return cached[1]
+            actual_key, parsed = read_json_with_stat(self.permissions_file)
+            if actual_key is None:
+                parsed = {}
+            self._permissions_cache = (actual_key, parsed)
+            return parsed
 
     def table_access(self, permissions, space, user):
         # 兼容共享的合成目录。已配置的用户清单（含空集）保留用户的明确授权。
@@ -349,17 +533,12 @@ class Platform:
         if allowed is None:
             return {'space_id': space, 'user_id': user, 'namespace': 'synthetic-sqlite',
                     'table_ids': [], 'legacy_table_names': [], 'complete_access': True}
-        catalog = json.loads(self.catalog_file.read_text()) if self.catalog_file.exists() else None
-        namespace = catalog['source_namespace'] if catalog else 'synthetic-sqlite'
-        if catalog:
-            by_id = {table['id']: table['name'] for table in catalog['tables']}
-        else:
-            by_id = dict.fromkeys(self.allowed_tables)
+        state = self._catalog_state()
         # 自定义目录和旧样例可以并存；同名目录键不得替其他旧表取得许可。
-        if not allowed <= set(by_id) | self.allowed_tables:
+        if not allowed <= state['valid_tables']:
             raise ValueError('invalid_input')
-        return {'space_id': space, 'user_id': user, 'namespace': namespace,
-                'table_ids': sorted(allowed & set(by_id)), 'legacy_table_names': sorted(allowed & self.allowed_tables),
+        return {'space_id': space, 'user_id': user, 'namespace': state['namespace'],
+                'table_ids': sorted(allowed & state['by_id_keys']), 'legacy_table_names': sorted(allowed & self.allowed_tables),
                 'complete_access': False}
 
     def query_denied_tables(self, permissions, space, owner):
@@ -368,21 +547,19 @@ class Platform:
         allowed = self.table_access(permissions, space, owner)
         if allowed is None:
             return set()
-        if self.catalog_file.exists():
-            catalog = json.loads(self.catalog_file.read_text())
-            allowed.update(table['name'] for table in catalog['tables'] if table['id'] in allowed)
+        state = self._catalog_state()
+        if state['has_file']:
+            by_id = state['by_id']
+            allowed.update(by_id[table_id] for table_id in tuple(allowed) if table_id in by_id)
         return self.allowed_tables - allowed
 
-    def operate(self,path,payload):
-        if path=='/catalog': return self.catalog(payload)
-        if path=='/catalog-access': return self.catalog_access(payload)
-        if path=='/validate':
-            if 'owner_id' not in payload:
-                return self.compile(payload)
-            owner = payload['owner_id']
-            space = payload.get('space_id')
-            if not isinstance(owner,str) or space != 'demo':
-                raise ValueError('invalid_input')
+    def operate(self, path, payload):
+        if path == '/catalog': return self.catalog(payload)
+        if path == '/catalog-access': return self.catalog_access(payload)
+        if path == '/validate':
+            if 'owner_id' not in payload: return self.compile(payload)
+            owner, space = payload['owner_id'], payload.get('space_id')
+            if not isinstance(owner, str) or space != 'demo': raise ValueError('invalid_input')
             return self.compile(payload, self.query_denied_tables(self.permissions(), space, owner))
         if path == '/permissions':
             space = payload.get('space_id')
@@ -395,15 +572,17 @@ class Platform:
                                or any(not isinstance(table, str) or not table for table in ids)
                                for user, ids in readers.items())))):
                 raise ValueError('invalid_input')
-            current = self.catalog_file.parent / 'permissions.json'
-            with LOCK:
-                permissions = self.permissions()
+            current = self.permissions_file
+            with self._lock:
+                permissions = copy.deepcopy(self.permissions())
                 permissions['denied_query_users'] = denied
                 if readers is not None:
                     permissions.setdefault('table_readers', {})[space] = readers
                 pending = current.with_suffix('.new')
                 pending.write_text(json.dumps(permissions))
                 pending.replace(current)
+                with self._cache_lock:
+                    self._permissions_cache = None
             req = Request(
                 os.environ['DATA_AGENT_API_URL'] + '/internal/live-changes',
                 data=json.dumps([{'kind': 'authority', 'space_id': space}]).encode(),
@@ -414,88 +593,180 @@ class Platform:
                 if response.status != 204:
                     raise OSError('权限已保存，变更通知未确认')
             return {'state': 'updated'}
-        qid=payload.get('query_id'); owner=payload.get('owner_id')
-        if not isinstance(qid,str) or not isinstance(owner,str): raise ValueError('invalid_input')
-        permissions=self.permissions()
-        denied_tables = self.query_denied_tables(permissions, 'demo', owner) if path in ('/submit','/status','/results','/result-authority') else set()
-        with LOCK,sqlite3.connect(self.ledger) as db:
-            db.row_factory=sqlite3.Row
-            row=db.execute('SELECT * FROM submissions WHERE id=? AND owner=?',(qid,owner)).fetchone()
-            if path=='/submit':
-                if payload.get('target_id') != 'synthetic-sqlite' or payload.get('target_version') != self.platform_version:
-                    raise ValueError('version_conflict')
-                report=self.compile(payload, denied_tables)
-                if report['state']!='passed': raise ValueError('sql_not_supported')
-                fp=hashlib.sha256(json.dumps(payload,sort_keys=True).encode()).hexdigest()
-                if row and row['fp']!=fp: raise ValueError('idempotency_conflict')
+        qid, owner = payload.get('query_id'), payload.get('owner_id')
+        if not isinstance(qid, str) or not isinstance(owner, str): raise ValueError('invalid_input')
+        permissions = self.permissions()
+        denied_tables = self.query_denied_tables(permissions, 'demo', owner) if path in ('/submit', '/status', '/results', '/result-authority') else set()
+        if path == '/submit':
+            if payload.get('target_id') != 'synthetic-sqlite' or payload.get('target_version') != self.platform_version:
+                raise ValueError('version_conflict')
+            if self.compile(payload, denied_tables)['state'] != 'passed': raise ValueError('sql_not_supported')
+            fp = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+            with self._lock:
+                db = self._ledger_db
+                row = db.execute('SELECT fp FROM submissions WHERE id=? AND owner=?', (qid, owner)).fetchone()
+                if row and row['fp'] != fp: raise ValueError('idempotency_conflict')
                 if not row:
-                    db.execute('INSERT INTO submissions(id,owner,fp,payload,state,ready_at,expires_at) VALUES(?,?,?,?,?,?,?)',(qid,owner,fp,json.dumps(payload),'running',time.time()+self.delay,time.time()+self.ttl))
-                    db.commit()
-                if self.unknown: raise ValueError('outcome_unknown')
-                return {'query_id':qid,'state':'running','result_ref':None,'source':'mock'}
+                    now = time.time()
+                    with db:
+                        db.execute('INSERT INTO submissions(id,owner,fp,payload,state,ready_at,expires_at) VALUES(?,?,?,?,?,?,?)',
+                                   (qid, owner, fp, json.dumps(payload), 'running', now + self.delay, now + self.ttl))
+            if self.unknown: raise ValueError('outcome_unknown')
+            return {'query_id': qid, 'state': 'running', 'result_ref': None, 'source': 'mock'}
+        with self._lock:
+            db = self._ledger_db
+            row = db.execute('SELECT * FROM submissions WHERE id=? AND owner=?', (qid, owner)).fetchone()
             if not row: raise ValueError('not_available')
-            if path in ('/results','/result-authority') and denied_tables:
+            if path in ('/results', '/result-authority') and denied_tables:
                 # 保存的 SQL 不重新取数。用同一 SQLite 授权回调核验当前表权限。
                 if self.compile(json.loads(row['payload']), denied_tables)['state'] != 'passed':
                     raise ValueError('result_unavailable')
-            if path=='/result-authority':
-                if time.time()>row['expires_at']: raise ValueError('result_expired')
-                if row['state']!='succeeded' or not row['result']: raise ValueError('result_unavailable')
-                saved=json.loads(row['result'])
-                if payload.get('result_ref')!=saved['result_ref']: raise ValueError('result_unavailable')
-                return {'query_id':qid,'owner_id':owner,'result_ref':saved['result_ref'],'state':'available','source':'mock',
-                        'saved_row_count':len(saved['rows']),'saved_result_complete':not saved['truncated']}
-            if path=='/cancel':
-                if row['state']=='running': db.execute('UPDATE submissions SET state="cancelled",cancel="completed" WHERE id=?',(qid,))
-                diagnostic=json.loads(row['diagnostic']) if row['diagnostic'] else None
-                return {'query_id':qid,'state':'cancelled' if row['state']=='running' else row['state'],'cancel_state':'completed' if row['state']=='running' else row['cancel'],'result_ref':qid if row['state']=='succeeded' else None,**({'error':'sql_execution_failed','diagnostic':diagnostic} if diagnostic else {})}
-            state=row['state']; result=json.loads(row['result']) if row['result'] else None
-            diagnostic=json.loads(row['diagnostic']) if row['diagnostic'] else None
-            if state=='running' and time.time()>=row['ready_at']:
-                args=json.loads(row['payload']); deadline=time.monotonic()+3
+            if path == '/result-authority':
+                if time.time() > row['expires_at']: raise ValueError('result_expired')
+                if row['state'] != 'succeeded' or not row['result']: raise ValueError('result_unavailable')
+                saved = self._parse_result(qid, row['result'])
+                if payload.get('result_ref') != saved['result_ref']: raise ValueError('result_unavailable')
+                return {'query_id': qid, 'owner_id': owner, 'result_ref': saved['result_ref'], 'state': 'available', 'source': 'mock',
+                        'saved_row_count': len(saved['rows']), 'saved_result_complete': not saved['truncated']}
+            if path == '/cancel':
+                if row['state'] == 'running':
+                    with db: db.execute('UPDATE submissions SET state="cancelled",cancel="completed" WHERE id=?', (qid,))
+                diagnostic = json.loads(row['diagnostic']) if row['diagnostic'] else None
+                return {'query_id': qid, 'state': 'cancelled' if row['state'] == 'running' else row['state'],
+                        'cancel_state': 'completed' if row['state'] == 'running' else row['cancel'],
+                        'result_ref': qid if row['state'] == 'succeeded' else None,
+                        **({'error': 'sql_execution_failed', 'diagnostic': diagnostic} if diagnostic else {})}
+            state = row['state']
+            result = self._parse_result(qid, row['result'])
+            diagnostic = json.loads(row['diagnostic']) if row['diagnostic'] else None
+            if state == 'running' and time.time() >= row['ready_at']:
+                args = json.loads(row['payload'])
+                deadline = time.monotonic() + 3
                 try:
-                    with sqlite3.connect(f'file:{self.business}?mode=ro',uri=True) as source, \
-                            contextlib.closing(sqlite3.connect(f'file:{self.business}?mode=ro',uri=True)) as probe:
-                        source.set_authorizer(ReadGuard(self.allowed_tables, probe, denied_tables))
-                        source.set_progress_handler(lambda: int(time.monotonic()>deadline),1000)
-                        cursor=source.execute(args['sql'],args.get('parameters',{}))
-                        rows=cursor.fetchmany(1001); truncated=len(rows)>1000; rows=rows[:1000]
-                        columns=[{'name':col[0],'type':('integer' if any(isinstance(r[i],int) for r in rows) and all(r[i] is None or isinstance(r[i],int) for r in rows) else 'number' if any(isinstance(r[i],(int,float)) for r in rows) and all(r[i] is None or isinstance(r[i],(int,float)) for r in rows) else 'text'),'encoding':'decimal_string'} for i,col in enumerate(cursor.description or [])]
-                        result={'query_id':qid,'source':'mock','columns':columns,'rows':[[None if cell is None else str(cell) for cell in r] for r in rows],'result_complete':not truncated,'truncated':truncated,'data_freshness':self.data_freshness,'result_ref':qid,'next_cursor':None,
-                                'saved_row_count':len(rows),'saved_result_complete':not truncated}
-                    state='succeeded'
-                except (sqlite3.Error,ValueError,TypeError,OverflowError) as error:
-                    state='failed'; diagnostic=sql_diagnostic(error)
-                db.execute('UPDATE submissions SET state=?,result=?,diagnostic=? WHERE id=?',(state,json.dumps(result) if result is not None else None,json.dumps(diagnostic) if diagnostic else None,qid))
-            if path=='/results':
-                if time.time()>row['expires_at']: raise ValueError('result_expired')
-                if state!='succeeded': raise ValueError('result_unavailable')
-                cursor=payload.get('cursor')
-                if cursor is not None and (not isinstance(cursor,str) or not cursor.isascii() or not cursor.isdigit() or (cursor!='0' and cursor.startswith('0'))): raise ValueError('invalid_input')
-                offset=int(cursor or 0)
-                if offset>len(result['rows']): raise ValueError('invalid_input')
-                page=result['rows'][offset:offset+100]; end=offset+len(page)
-                return {**result,'rows':page,'next_cursor':str(end) if end<len(result['rows']) else None,'result_complete':result['result_complete'] and offset==0 and end==len(result['rows']),'fetched_offset':str(offset),
-                        'saved_row_count':len(result['rows']),'saved_result_complete':not result['truncated']}
-            if path not in ('/lookup','/status'): raise ValueError('not_available')
-            return {'query_id':qid,'state':state,'result_ref':qid if state=='succeeded' else None,'source':'mock',**({'error':'sql_execution_failed','diagnostic':diagnostic} if diagnostic else {})}
+                    source, probe = self._business_connections()
+                    source.set_authorizer(ReadGuard(self.allowed_tables, probe, denied_tables))
+                    source.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+                    try:
+                        cursor = source.execute(args['sql'], args.get('parameters', {}))
+                        try:
+                            rows = cursor.fetchmany(1001)
+                            description = cursor.description or []
+                        finally:
+                            cursor.close()
+                    finally:
+                        source.set_progress_handler(None, 0)
+                        source.set_authorizer(None)
+                    truncated = len(rows) > 1000
+                    rows = rows[:1000]
+                    columns = [{'name': col[0],
+                                'type': ('integer' if any(isinstance(r[i], int) for r in rows) and all(r[i] is None or isinstance(r[i], int) for r in rows)
+                                         else 'number' if any(isinstance(r[i], (int, float)) for r in rows) and all(r[i] is None or isinstance(r[i], (int, float)) for r in rows)
+                                         else 'text'),
+                                'encoding': 'decimal_string'} for i, col in enumerate(description)]
+                    result = {'query_id': qid, 'source': 'mock', 'columns': columns,
+                              'rows': [[None if cell is None else str(cell) for cell in r] for r in rows],
+                              'result_complete': not truncated, 'truncated': truncated,
+                              'data_freshness': self.data_freshness, 'result_ref': qid, 'next_cursor': None,
+                              'saved_row_count': len(rows), 'saved_result_complete': not truncated}
+                    state = 'succeeded'
+                except (sqlite3.Error, ValueError, TypeError, OverflowError) as error:
+                    state = 'failed'
+                    diagnostic = sql_diagnostic(error)
+                raw_result = json.dumps(result) if result is not None else None
+                with db:
+                    db.execute('UPDATE submissions SET state=?,result=?,diagnostic=? WHERE id=?',
+                               (state, raw_result, json.dumps(diagnostic) if diagnostic else None, qid))
+                if raw_result is not None:
+                    self._result_cache[qid] = (raw_result, result)
+                    if len(self._result_cache) > 64:
+                        self._result_cache.popitem(last=False)
+            if path == '/results':
+                if time.time() > row['expires_at']: raise ValueError('result_expired')
+                if state != 'succeeded': raise ValueError('result_unavailable')
+                cursor = payload.get('cursor')
+                if cursor is not None and (not isinstance(cursor, str) or not cursor.isascii() or not cursor.isdigit() or (cursor != '0' and cursor.startswith('0'))):
+                    raise ValueError('invalid_input')
+                offset = int(cursor or 0)
+                if offset > len(result['rows']): raise ValueError('invalid_input')
+                page = result['rows'][offset:offset + 100]
+                end = offset + len(page)
+                return {**result, 'rows': page, 'next_cursor': str(end) if end < len(result['rows']) else None,
+                        'result_complete': result['result_complete'] and offset == 0 and end == len(result['rows']),
+                        'fetched_offset': str(offset), 'saved_row_count': len(result['rows']),
+                        'saved_result_complete': not result['truncated']}
+            if path not in ('/lookup', '/status'): raise ValueError('not_available')
+            return {'query_id': qid, 'state': state, 'result_ref': qid if state == 'succeeded' else None, 'source': 'mock',
+                    **({'error': 'sql_execution_failed', 'diagnostic': diagnostic} if diagnostic else {})}
+
 
 class Handler(BaseHTTPRequestHandler):
-    def log_message(self,*_args): pass
-    def send(self,status,value):
-        body=json_bytes(value); self.send_response(status); self.send_header('Content-Type','application/json'); self.send_header('Content-Length',str(len(body))); self.end_headers(); self.wfile.write(body)
-    def do_GET(self):
-        self.send(200,{'state':'healthy','source':'mock'}) if self.path=='/health' else self.send(404,{'code':'not_available'})
-    def do_POST(self):
-        if not hmac.compare_digest(self.headers.get('Authorization',''),'Bearer '+self.server.token): return self.send(401,{'code':'unauthenticated'})
+    protocol_version = 'HTTP/1.1'
+    disable_nagle_algorithm = True
+    timeout = 60
+
+    def log_message(self, *_args):
+        pass
+
+    def send(self, status, value, close=False):
+        body = json_bytes(value)
+        if close:
+            self.close_connection = True
         try:
-            size=int(self.headers.get('Content-Length','0'))
-            if size<2 or size>131072: raise ValueError('invalid_input')
-            data=json.loads(self.rfile.read(size)); result=self.server.platform.operate(self.path,data); self.send(200,result)
-        except SourceVersionConflict as error: self.send(409,{'code':'version_conflict','message':str(error)})
-        except CatalogPayloadLimit as error: self.send(413,{'code':'payload_limit','message':str(error)})
-        except ValueError as e: self.send(409,{'code':str(e) if str(e) in {'forbidden','invalid_input','sql_not_supported','idempotency_conflict','outcome_unknown','not_available','result_expired','result_unavailable','version_conflict'} else 'invalid_input'})
-        except (sqlite3.Error,OSError): self.send(503,{'code':'upstream_failed'})
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            if self.close_connection:
+                self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+
+    def do_GET(self):
+        # 若 GET 意外携带未消费请求体，响应后主动断连以维持 HTTP/1.1 帧边界。
+        raw_length = self.headers.get('Content-Length')
+        close = bool(self.headers.get('Transfer-Encoding')) or (raw_length is not None and raw_length != '0')
+        if self.path == '/health':
+            self.send(200, {'state': 'healthy', 'source': 'mock'}, close=close)
+        else:
+            self.send(404, {'code': 'not_available'}, close=close)
+
+    def do_POST(self):
+        # 鉴权失败、分块传输或长度非法时未消费请求体，必须关闭连接防止污染 keep-alive 帧边界。
+        if self.headers.get('Transfer-Encoding'):
+            return self.send(409, {'code': 'invalid_input'}, close=True)
+        if not hmac.compare_digest(self.headers.get('Authorization', ''), 'Bearer ' + self.server.token):
+            return self.send(401, {'code': 'unauthenticated'}, close=True)
+        raw_length = self.headers.get('Content-Length')
+        try:
+            size = int(raw_length) if raw_length is not None else 0
+        except ValueError:
+            return self.send(409, {'code': 'invalid_input'}, close=True)
+        if size < 2 or size > 131072:
+            return self.send(409, {'code': 'invalid_input'}, close=True)
+        try:
+            raw = self.rfile.read(size)
+        except OSError:
+            self.close_connection = True
+            return
+        if len(raw) != size:
+            self.close_connection = True
+            return
+        try:
+            data = json.loads(raw)
+            result = self.server.platform.operate(self.path, data)
+            self.send(200, result)
+        except SourceVersionConflict as error:
+            self.send(409, {'code': 'version_conflict', 'message': str(error)})
+        except CatalogPayloadLimit as error:
+            self.send(413, {'code': 'payload_limit', 'message': str(error)})
+        except ValueError as e:
+            self.send(409, {'code': str(e) if str(e) in {'forbidden', 'invalid_input', 'sql_not_supported', 'idempotency_conflict', 'outcome_unknown', 'not_available', 'result_expired', 'result_unavailable', 'version_conflict'} else 'invalid_input'})
+        except (sqlite3.Error, OSError):
+            self.send(503, {'code': 'upstream_failed'})
+        except Exception:
+            self.close_connection = True
+            raise
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser();parser.add_argument('--directory',type=Path,required=True);parser.add_argument('--port',type=int,required=True);args=parser.parse_args()

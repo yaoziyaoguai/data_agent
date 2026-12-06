@@ -7,9 +7,6 @@ import {
   type SimpleStreamOptions,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import { streamSimple as completions } from "@earendil-works/pi-ai/api/openai-completions";
-import { streamSimple as responses } from "@earendil-works/pi-ai/api/openai-responses";
-import { streamSimple as anthropic } from "@earendil-works/pi-ai/api/anthropic-messages";
 import { isContextOverflow, isRetryableAssistantError } from "@earendil-works/pi-ai/compat";
 import type {
   FinalizeModelCall,
@@ -17,9 +14,31 @@ import type {
 } from "../../../packages/contracts/generated/boundary.ts";
 import { rustRequestFailure, RustTransport } from "../transport/client.ts";
 import contractSchema from "../../../packages/contracts/schema.json" with { type: "json" };
-import { providerEndpoint } from "./endpoint.ts";
+import { sharedProviderEndpoint } from "./endpoint.ts";
 import { providerUsage } from "./usage.ts";
 import { effectiveOutputCap, planForProfile } from "../../../packages/contracts/capacity.ts";
+
+// 按实际模型协议懒加载供应商 SDK，避免 Bridge 启动与本地 mock 回合加载无关协议包。
+type ProviderStreamFn = (
+  model: Model<Api>,
+  context: TranscriptContext,
+  options?: SimpleStreamOptions,
+) => AsyncIterable<import("@earendil-works/pi-ai").AssistantMessageEvent>;
+const providerStreamCache = new Map<ModelConnection["api"], Promise<ProviderStreamFn>>();
+function loadProviderStream(api: ModelConnection["api"]): Promise<ProviderStreamFn> {
+  let pending = providerStreamCache.get(api);
+  if (!pending) {
+    pending = (
+      api === "openai-completions"
+        ? import("@earendil-works/pi-ai/api/openai-completions")
+        : api === "openai-responses"
+          ? import("@earendil-works/pi-ai/api/openai-responses")
+          : import("@earendil-works/pi-ai/api/anthropic-messages")
+    ).then((mod) => mod.streamSimple as unknown as ProviderStreamFn);
+    providerStreamCache.set(api, pending);
+  }
+  return pending;
+}
 const dataToolNames = new Set<string>(
   contractSchema.$defs.DataToolInvocation.properties.tool_name.enum,
 );
@@ -46,6 +65,7 @@ export function guardedModelStream(
     : (profile.request_timeout_ms ?? 90000);
   if (!Number.isInteger(timeoutMs) || timeoutMs < 50 || timeoutMs > 600000)
     throw new Error("provider_configuration_invalid");
+  const frozenCapacity = planForProfile(profile);
   return (
     model: Model<Api>,
     context: TranscriptContext,
@@ -63,7 +83,7 @@ export function guardedModelStream(
       let admissionError: string | undefined;
       const usageCollector = providerUsage(connection.api);
       let rawUsage: { input_tokens: number; output_tokens: number } | undefined;
-      let endpoint: ReturnType<typeof providerEndpoint> | undefined;
+      let endpoint: ReturnType<typeof sharedProviderEndpoint> | undefined;
       let settlement: FinalizeModelCall | undefined;
       let outcome: FinalizeModelCall["outcome"];
       const phase: { current: 'payload' | 'reserve' | 'send' | 'provider'; started: number } = {
@@ -185,9 +205,13 @@ export function guardedModelStream(
             : input instanceof Request
               ? await input.clone().text()
               : "";
-        const actual = createHash("sha256")
-          .update(JSON.stringify(JSON.parse(body)))
-          .digest("hex");
+        // 先对原始紧凑 JSON 做一次 SHA-256，命中则省去全量 JSON.parse + JSON.stringify；仅格式不同时再规范化校验。
+        let actual = createHash("sha256").update(body).digest("hex");
+        if (actual !== parameters_fingerprint) {
+          actual = createHash("sha256")
+            .update(JSON.stringify(JSON.parse(body)))
+            .digest("hex");
+        }
         if (actual !== parameters_fingerprint)
           throw new Error("provider_parameters_changed");
         phase.current = 'send';
@@ -225,7 +249,7 @@ export function guardedModelStream(
 
       try {
         checkCapacity?.(context);
-        endpoint = providerEndpoint(
+        endpoint = sharedProviderEndpoint(
           connection.baseUrl,
           connection.protocolTest,
         );
@@ -256,7 +280,16 @@ export function guardedModelStream(
           onPayload: async (value) => {
             if (!value || typeof value !== "object")
               throw new Error("provider_payload_invalid");
-            const payload = JSON.parse(JSON.stringify(value));
+            // 仅浅拷贝顶层字段（Anthropic 旧分支再浅拷贝目标 tool），避免每次模型调用深克隆整份会话与工具定义。
+            const payload = { ...(value as Record<string, unknown>) } as Record<string, unknown> & {
+              tools?: unknown;
+              input?: unknown;
+              messages?: unknown;
+              max_output_tokens?: unknown;
+              max_tokens?: unknown;
+              max_completion_tokens?: unknown;
+              thinking?: { type?: unknown; budget_tokens?: unknown };
+            };
             // 仅旧启动配置沿用历史DeepSeek参数，新配置使用Pi原生协议能力。
             if (!profile.configured_model)
               Object.assign(payload, {
@@ -280,23 +313,32 @@ export function guardedModelStream(
                 const fields = branches[0], required = branches.at(-1)?.required;
                 if (![2, 3].includes(branches.length) || fields?.type !== 'object' || !fields.properties?.action || !required)
                   throw new Error('provider_payload_invalid');
-                const serializedTask = payload.tools?.find((tool: {name?: string}) => tool.name === 'update_analysis_task');
-                if (serializedTask) serializedTask.input_schema = {type: 'object', properties: fields.properties, required};
+                if (Array.isArray(payload.tools)) {
+                  const taskIdx = payload.tools.findIndex((tool: {name?: string}) => tool?.name === 'update_analysis_task');
+                  if (taskIdx >= 0) {
+                    const clonedTools = [...payload.tools];
+                    clonedTools[taskIdx] = { ...(clonedTools[taskIdx] as Record<string, unknown>), input_schema: {type: 'object', properties: fields.properties, required} };
+                    payload.tools = clonedTools;
+                  }
+                }
               }
             }
             const requestedOutputCap =
               connection.api === "openai-responses"
                 ? payload.max_output_tokens
                 : (payload.max_tokens ?? payload.max_completion_tokens);
+            const thinkingBudget = payload.thinking?.budget_tokens;
             if (
+              typeof requestedOutputCap !== "number" ||
               !Number.isInteger(requestedOutputCap) ||
               requestedOutputCap < 1 ||
               requestedOutputCap > outputCap ||
               (payload.thinking?.type === "enabled" &&
                 connection.api === "anthropic-messages" &&
-                (!Number.isInteger(payload.thinking.budget_tokens) ||
-                  payload.thinking.budget_tokens < 1024 ||
-                  payload.thinking.budget_tokens >= requestedOutputCap))
+                (typeof thinkingBudget !== "number" ||
+                  !Number.isInteger(thinkingBudget) ||
+                  thinkingBudget < 1024 ||
+                  thinkingBudget >= requestedOutputCap))
             )
               throw new Error("model_output_limit");
             const messages =
@@ -318,7 +360,7 @@ export function guardedModelStream(
               (payload.tools !== undefined && !Array.isArray(payload.tools)) ||
               additionalToolLists.some((list) => !Array.isArray(list)) ||
               (profile.toolset !== "data" &&
-                (payload.tools?.length ?? 0) +
+                (Array.isArray(payload.tools) ? payload.tools.length : 0) +
                   additionalToolLists.reduce<number>(
                     (sum, list) => sum + (Array.isArray(list) ? list.length : 0),
                     0,
@@ -351,8 +393,10 @@ export function guardedModelStream(
                   throw new Error("provider_payload_invalid");
               }
             }
+            // 整份协议载荷仅序列化一次，复用其字符串做字节上限、估算 token 与 SHA-256 指纹。
+            const serializedPayload = JSON.stringify(payload);
             if (
-              Buffer.byteLength(JSON.stringify(payload), "utf8") >
+              Buffer.byteLength(serializedPayload, "utf8") >
               (profile.payload_bytes_limit ?? 2048)
             ) {
               throw new Error(
@@ -361,21 +405,20 @@ export function guardedModelStream(
                   : "model_input_limit",
               );
             }
-            const capacity = planForProfile(profile);
-            if (typeof capacity === "string")
+            if (typeof frozenCapacity === "string")
               throw new Error("model_input_limit");
-            if (capacity) {
+            if (frozenCapacity) {
               // 使用完整协议投影的字符估算（不是精确分词）；工具、临时上下文和转义均在其中。
               // 正常请求在预留线前交Pi原生compact-and-retry；摘要本身仍受I与C约束。
-              const estimatedInput = Math.ceil(JSON.stringify(payload).length / 4);
+              const estimatedInput = Math.ceil(serializedPayload.length / 4);
               const inputCap = getCurrentTools(context.messages).length > 0
-                ? capacity.trigger
-                : Math.min(profile.input_limit, capacity.contextWindow - requestedOutputCap);
+                ? frozenCapacity.trigger
+                : Math.min(profile.input_limit, frozenCapacity.contextWindow - requestedOutputCap);
               if (estimatedInput > inputCap)
                 throw new Error("request_too_large: model_input_limit");
             }
             parameters_fingerprint = createHash("sha256")
-              .update(JSON.stringify(payload))
+              .update(serializedPayload)
               .digest("hex");
             phase.current = 'reserve';
             phase.started = Date.now();
@@ -414,24 +457,8 @@ export function guardedModelStream(
             return payload;
           },
         };
-        const upstream =
-          connection.api === "openai-completions"
-            ? completions(
-                model as Model<"openai-completions">,
-                context,
-                streamOptions,
-              )
-            : connection.api === "openai-responses"
-              ? responses(
-                  model as Model<"openai-responses">,
-                  context,
-                  streamOptions,
-                )
-              : anthropic(
-                  model as Model<"anthropic-messages">,
-                  context,
-                  streamOptions,
-                );
+        const streamProvider = await loadProviderStream(connection.api);
+        const upstream = streamProvider(model, context, streamOptions);
         for await (const event of upstream) {
           if (event.type === "done") {
             if (!rawUsage) throw new Error("model_usage_unknown");

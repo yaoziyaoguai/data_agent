@@ -62,62 +62,60 @@ function httpsProxyUrl(hostname: string): string | undefined {
   return raw;
 }
 
-export function providerEndpoint(baseUrl: string, protocolTest: boolean) {
-  const base = new URL(baseUrl);
-  const test =
-    protocolTest && base.protocol === "http:" && base.hostname === "127.0.0.1";
-  if (
-    base.username ||
-    base.password ||
-    base.search ||
-    base.hash ||
-    (!test &&
-      (base.protocol !== "https:" ||
-        isIP(base.hostname.replace(/^\[|\]$/g, "")) ||
-        base.hostname === "localhost" ||
-        /\.(localhost|local)\.?$/i.test(base.hostname)))
-  )
-    throw new Error("provider_configuration_invalid");
-
-  // 若宿主环境配置了 HTTPS_PROXY（如企业网络代理），尊重代理并继续对可解析公网地址执行 SSRF 校验。
-  const proxyUri = test ? undefined : httpsProxyUrl(base.hostname);
-  const dispatcher = proxyUri
+function createDispatcher(test: boolean, proxyUri: string | undefined) {
+  return proxyUri
     ? new ProxyAgent({
         uri: proxyUri,
         headersTimeout: 0,
         bodyTimeout: 0,
       })
     : new Agent({
-        // 由冻结profile的AbortSignal统一控制整次请求，避免底层300秒默认值提前截断。
+        // 由冻结profile的AbortSignal统一控制整次请求，避免底层300秒默认值提前截断；开启 HTTP/1.1 Keep-Alive 复用连接。
         headersTimeout: 0,
         bodyTimeout: 0,
+        keepAliveTimeout: 30_000,
+        keepAliveMaxTimeout: 60_000,
+        pipelining: 1,
         connect: {
-          lookup: (hostname, options, callback) => {
-            void lookup(hostname, { all: true })
-              .then((addresses) => {
-                if (
-                  !addresses.length ||
-                  addresses.some((item) => !publicAddress(item.address))
-                ) {
-                  callback(new Error("provider_endpoint_rejected"), [], undefined);
-                  return;
-                }
-                const available = options.family
-                  ? addresses.filter((item) => item.family === options.family)
-                  : addresses;
-                if (!available.length) {
-                  callback(new Error("provider_endpoint_rejected"), [], undefined);
-                  return;
-                }
-                if (options.all) callback(null, available, undefined);
-                else callback(null, available[0].address, available[0].family);
-              })
-              .catch(() =>
-                callback(new Error("provider_endpoint_unavailable"), [], undefined),
-              );
-          },
+          autoSelectFamily: false,
+          ...(test
+            ? {}
+            : {
+                lookup: (hostname, options, callback) => {
+                  void lookup(hostname, { all: true })
+                    .then((addresses) => {
+                      if (
+                        !addresses.length ||
+                        addresses.some((item) => !publicAddress(item.address))
+                      ) {
+                        callback(new Error("provider_endpoint_rejected"), [], undefined);
+                        return;
+                      }
+                      const available = options.family
+                        ? addresses.filter((item) => item.family === options.family)
+                        : addresses;
+                      if (!available.length) {
+                        callback(new Error("provider_endpoint_rejected"), [], undefined);
+                        return;
+                      }
+                      if (options.all) callback(null, available, undefined);
+                      else callback(null, available[0].address, available[0].family);
+                    })
+                    .catch(() =>
+                      callback(new Error("provider_endpoint_unavailable"), [], undefined),
+                    );
+                },
+              }),
         },
       });
+}
+
+function buildEndpoint(
+  base: URL,
+  proxyUri: string | undefined,
+  dispatcher: Agent | ProxyAgent,
+  close: () => Promise<void>,
+) {
   return {
     fetch: (async (input, init) => {
       const targetUrl = input instanceof Request ? input.url : String(input);
@@ -150,6 +148,55 @@ export function providerEndpoint(baseUrl: string, protocolTest: boolean) {
         redirect: "error",
       })) as unknown as Response;
     }) satisfies typeof fetch,
-    close: () => dispatcher.close(),
+    close,
   };
+}
+
+function validateEndpointUrl(baseUrl: string, protocolTest: boolean) {
+  const base = new URL(baseUrl);
+  const test =
+    protocolTest && base.protocol === "http:" && base.hostname === "127.0.0.1";
+  if (
+    base.username ||
+    base.password ||
+    base.search ||
+    base.hash ||
+    (!test &&
+      (base.protocol !== "https:" ||
+        isIP(base.hostname.replace(/^\[|\]$/g, "")) ||
+        base.hostname === "localhost" ||
+        /\.(localhost|local)\.?$/i.test(base.hostname)))
+  )
+    throw new Error("provider_configuration_invalid");
+  // 若宿主环境配置了 HTTPS_PROXY（如企业网络代理），尊重代理并继续对可解析公网地址执行 SSRF 校验。
+  const proxyUri = test ? undefined : httpsProxyUrl(base.hostname);
+  return { base, test, proxyUri };
+}
+
+// 进程级共享连接池（按 origin + 模式 + 代理配置隔离），避免同端点跨回合与跨消息重复 TCP/TLS 握手。
+const sharedDispatchers = new Map<string, Agent | ProxyAgent>();
+
+export function sharedProviderEndpoint(baseUrl: string, protocolTest: boolean) {
+  const { base, test, proxyUri } = validateEndpointUrl(baseUrl, protocolTest);
+  const key = `${base.origin}\0${test ? "1" : "0"}\0${proxyUri ?? ""}`;
+  let dispatcher = sharedDispatchers.get(key);
+  if (!dispatcher) {
+    dispatcher = createDispatcher(test, proxyUri);
+    sharedDispatchers.set(key, dispatcher);
+    if (sharedDispatchers.size > 16) {
+      const oldestKey = sharedDispatchers.keys().next().value;
+      if (oldestKey !== undefined) {
+        const oldest = sharedDispatchers.get(oldestKey);
+        sharedDispatchers.delete(oldestKey);
+        void oldest?.close();
+      }
+    }
+  }
+  return buildEndpoint(base, proxyUri, dispatcher, async () => {});
+}
+
+export function providerEndpoint(baseUrl: string, protocolTest: boolean) {
+  const { base, test, proxyUri } = validateEndpointUrl(baseUrl, protocolTest);
+  const dispatcher = createDispatcher(test, proxyUri);
+  return buildEndpoint(base, proxyUri, dispatcher, () => dispatcher.close());
 }

@@ -112,7 +112,9 @@ def wait_health(url, processes, service, runtime_dir, timeout=25):
     started = time.monotonic()
     log = runtime_dir / (service + '.log')
     print(f'startup service={service} stage=waiting log={log}', flush=True)
-    while time.monotonic() - started < timeout:
+    # 短起步阶梯轮询（0.02s -> 0.1s）：快速感知就绪同时控制长初始化阶段开销。
+    delay = 0.02
+    while True:
         for name, process in processes:
             code = process.poll()
             if code is not None:
@@ -125,7 +127,11 @@ def wait_health(url, processes, service, runtime_dir, timeout=25):
                     return
         except (OSError, urllib.error.URLError):
             pass
-        time.sleep(.1)
+        remaining = timeout - (time.monotonic() - started)
+        if remaining <= 0:
+            break
+        time.sleep(min(delay, remaining))
+        delay = min(0.1, delay * 1.5)
     raise RuntimeError(f'startup service={service} stage=timeout elapsed={time.monotonic()-started:.2f}s log={log}')
 
 
@@ -271,34 +277,55 @@ def main():
         'public_content_retention': env['DATA_AGENT_PUBLIC_CONTENT_RETENTION'],
         'tool_contract_version': 2,
     }, ensure_ascii=False, indent=2) + '\n')
-    commands = [
-        ('platform', ['python3','apps/platform-mock/server.py','--directory',str(private/'platform'),'--port',str(ports['platform'])]),
-        ('api', [str(ROOT / 'target/debug/data-agent-api')]),
-        ('bridge', ['node', 'apps/agent/server.ts']),
-        ('worker', [str(ROOT / 'target/debug/data-agent-worker')]),
-        ('web', ['node', 'node_modules/vite/bin/vite.js', 'apps/web', '--config', 'apps/web/vite.config.ts', '--port', str(ports['web'])]),
-    ]
-    if memory_provider=='mem0':
-        commands.insert(2,('memory',[str(ROOT/'.local/memory-venv/bin/python'),'apps/memory/server.py','--configuration',str(effective_memory_configuration),'--directory',str(memory_directory),'--port',str(ports['memory'])]))
+    service_commands = {
+        'platform': ['python3', 'apps/platform-mock/server.py', '--directory', str(private / 'platform'), '--port', str(ports['platform'])],
+        'api': [str(ROOT / 'target/debug/data-agent-api')],
+        'bridge': ['node', 'apps/agent/server.ts'],
+        'worker': [str(ROOT / 'target/debug/data-agent-worker')],
+        'web': ['node', 'node_modules/vite/bin/vite.js', 'apps/web', '--config', 'apps/web/vite.config.ts', '--port', str(ports['web'])],
+    }
+    if memory_provider == 'mem0':
+        service_commands['memory'] = [
+            str(ROOT / '.local/memory-venv/bin/python'), 'apps/memory/server.py',
+            '--configuration', str(effective_memory_configuration),
+            '--directory', str(memory_directory), '--port', str(ports['memory']),
+        ]
     processes, logs = [], []
+
+    def spawn_service(name):
+        log = (private / (name + '.log')).open('w')
+        logs.append(log)
+        print(f'startup service={name} stage=spawn log={log.name}', flush=True)
+        service_env = {**env, **(model_credentials if name in ('api', 'bridge', 'worker', 'memory') else {})}
+        processes.append((name, subprocess.Popen(service_commands[name], cwd=ROOT, env=service_env, stdout=log, stderr=log)))
+
     def interrupt(_signal, _frame):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupt)
     try:
-        for name, argv in commands:
-            log = (private / (name + '.log')).open('w')
-            logs.append(log)
-            print(f'startup service={name} stage=spawn log={log.name}', flush=True)
-            processes.append((name, subprocess.Popen(argv, cwd=ROOT, env={**env,**(model_credentials if name in ('api','bridge','worker','memory') else {})}, stdout=log, stderr=log)))
-            if name in ('api', 'bridge','platform','memory'):
-                # API完成目录初始化后才监听；本机已观测57秒就绪，仅此启动阶段保留75秒预算。
-                wait_health('http://127.0.0.1:' + str(ports[name]) + '/health', processes, name, private,
-                            timeout=75 if name == 'api' else 25)
+        # 第一阶段：先并行拉起并就绪平台与可选记忆服务（api 启动初始化依赖它们）。
+        foundation = ('platform', 'memory') if memory_provider == 'mem0' else ('platform',)
+        for name in foundation:
+            spawn_service(name)
+        for name in foundation:
+            wait_health('http://127.0.0.1:' + str(ports[name]) + '/health', processes, name, private)
+        # 第二阶段：并行拉起 api、bridge、web，消除串行等待窗口；逐项核对就绪并持续检查任一进程早退。
+        for name in ('api', 'bridge', 'web'):
+            spawn_service(name)
+        # API完成目录初始化后才监听；本机已观测57秒就绪，仅此启动阶段保留75秒预算，期间 bridge 与 web 并行初始化。
+        wait_health('http://127.0.0.1:' + str(ports['api']) + '/health', processes, 'api', private, timeout=75)
+        wait_health('http://127.0.0.1:' + str(ports['bridge']) + '/health', processes, 'bridge', private)
         wait_health('http://127.0.0.1:' + str(ports['web']), processes, 'web', private)
+        # 第三阶段：核心服务端就绪后再拉起 worker，并完成开发身份检查。
+        spawn_service('worker')
         model_label = ('DeepSeek V4 Pro' if model_profile['model_id'] == 'deepseek-v4-pro' else 'DeepSeek Flash') if model_profile else '本地模拟模型'
         for user in users:
             with request(env['DATA_AGENT_API_URL'] + '/session', identities[user]) as response:
                 assert json.load(response) == {'user_id': user,'space_id':'demo','space_name':'合成座舱语音空间','model_label':model_label}
+        for name, process in processes:
+            code = process.poll()
+            if code is not None:
+                raise RuntimeError(f'startup service={name} stage=exited code={code} log={private / (name + ".log")}')
         print('工作台：http://127.0.0.1:' + str(ports['web']) + '/', flush=True)
         print('演示登录凭据：' + str(credentials.relative_to(ROOT)) + ' 中的 ' + '、'.join(users) + ' 值；此文件不进入 Git。', flush=True)
         if args.check:

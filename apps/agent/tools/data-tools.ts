@@ -118,6 +118,33 @@ function expand(value: unknown, seenRefs = new Set<string>(), includeDescription
   return value;
 }
 export type DataToolName = keyof typeof definitions;
+const READ_TOOL_NAMES = new Set(["search_knowledge", "read_knowledge", "read_source"]);
+const STATUS_NOTES: Record<string, string> = {
+  not_submitted: "SQL未提交执行；保存草稿不等于执行。",
+  queued: "已提交查询并进入队列；实时执行状态以查询卡片为准。",
+  submitting: "已发出提交请求，回执时刻尚未收到平台受理确认；实时状态以查询卡片为准。",
+  submission_unknown: "提交回执未知，沿原查询身份查证，不能另建查询重做。",
+  running: "已提交查询，平台已受理（回执时刻观察）；实时进度以查询卡片为准。",
+  succeeded: "平台确认查询成功；结论还须核对实际结果和原条件。",
+  failed: "查询失败，不能当作空结果或执行成功。",
+  cancelled: "查询已取消，不能当作完成结果。",
+};
+// 各工具的参数 Schema 仅取决于静态契约定义；进程内按需展开一次并复用，避免每次交付重复深遍历 schema.json。
+const expandedToolParametersCache = new Map<DataToolName, TSchema>();
+function expandedToolParameters(name: DataToolName, contract: (typeof definitions)[DataToolName][0]): TSchema {
+  let cached = expandedToolParametersCache.get(name);
+  if (cached) return cached;
+  const parameterContract = contract === "CurrentRequestQueryInput" ? "RequestQueryInput" : contract;
+  const parameters = expand(schema.$defs[parameterContract], new Set<string>(), true, true) as Record<string, unknown>;
+  if (name === "update_analysis_task") {
+    const [fields, , required] = parameters.allOf as Record<string, unknown>[];
+    delete parameters.allOf;
+    Object.assign(parameters, fields, required);
+  }
+  cached = Type.Unsafe(parameters as TSchema);
+  expandedToolParametersCache.set(name, cached);
+  return cached;
+}
 export type AnswerCandidate = {
   text: string;
   sdkId: string;
@@ -270,7 +297,7 @@ export function dataTools(
     }
     if (fault === "before_business_commit") process.exit(73);
     // 原登记版本决定容量提示；当前run只提供授权绑定，不改原tool合同。
-    const budget = operation.tool_contract_version === 2 && ['search_knowledge', 'read_knowledge', 'read_source'].includes(name)
+    const budget = operation.tool_contract_version === 2 && READ_TOOL_NAMES.has(name)
       ? responseBudget?.(sdkId, usageTokens) : undefined;
     const invocation = budget ? {...input, response_budget: budget} : input;
     let receipt: DataToolOutcome;
@@ -337,19 +364,9 @@ export function dataTools(
         return {content: [{type: "text" as const, text: error instanceof Error ? error.message : "skill_read_failed"}], details: undefined, isError: true};
       }
     }
-    if (receipt.tool_contract_version === 2 && ['search_knowledge', 'read_knowledge', 'read_source'].includes(name)) {
+    if (receipt.tool_contract_version === 2 && READ_TOOL_NAMES.has(name)) {
       return {content: [{type: 'text' as const, text: JSON.stringify(receipt.data)}], details: receipt, isError: false};
     }
-    const statusNotes: Record<string, string> = {
-      not_submitted: "SQL未提交执行；保存草稿不等于执行。",
-      queued: "已提交查询并进入队列；实时执行状态以查询卡片为准。",
-      submitting: "已发出提交请求，回执时刻尚未收到平台受理确认；实时状态以查询卡片为准。",
-      submission_unknown: "提交回执未知，沿原查询身份查证，不能另建查询重做。",
-      running: "已提交查询，平台已受理（回执时刻观察）；实时进度以查询卡片为准。",
-      succeeded: "平台确认查询成功；结论还须核对实际结果和原条件。",
-      failed: "查询失败，不能当作空结果或执行成功。",
-      cancelled: "查询已取消，不能当作完成结果。",
-    };
     if (name === "execute_query" && Array.isArray(receipt.data.queries)) {
       return {content: [{type: "text" as const, text: JSON.stringify({
         ...receipt.data, status_note: "本批每项状态分别以queries回执为准；已确认项沿原消息和预算，不重复提交。",
@@ -357,7 +374,7 @@ export function dataTools(
     }
     const query = name === "get_query" ? receipt.data.query : receipt.data;
     const status = query && typeof query === "object" && !Array.isArray(query) && "execution_state" in query ? query.execution_state : undefined;
-    const statusNote = typeof status === "string" ? statusNotes[status] : undefined;
+    const statusNote = typeof status === "string" ? STATUS_NOTES[status] : undefined;
     // 阶段感知提示：核对通过且待确认、尚未提交时，明确下一步就是提交，避免模型
     // 误把get_query当任务终点而stop（J01）。
     const executeHint = name === "get_query" && !transport.run.workspace_context?.result_notification
@@ -380,15 +397,9 @@ export function dataTools(
       ...(name === "update_analysis_task" && receipt.answer_parts !== undefined ? {answer_parts: receipt.answer_parts} : {}),
     })}], details: receipt, isError: false};
   };
-  const tools: ToolDefinition[] = Object.entries(definitions)
+  const tools: ToolDefinition[] = (Object.entries(definitions) as [DataToolName, (typeof definitions)[DataToolName]][])
     .map(([name, [contract, description]]) => {
-    const parameterContract = contract === "CurrentRequestQueryInput" ? "RequestQueryInput" : contract;
-    const parameters = expand(schema.$defs[parameterContract], new Set<string>(), true, true) as Record<string, unknown>;
-    if (name === 'update_analysis_task') {
-      const [fields, , required] = parameters.allOf as Record<string, unknown>[];
-      delete parameters.allOf;
-      Object.assign(parameters, fields, required);
-    }
+    const parameters = expandedToolParameters(name, contract);
     return {
       ...(name === "read" ? {promptSnippet: nativeSkillRead.promptSnippet, promptGuidelines: nativeSkillRead.promptGuidelines} : {}),
       name, label: name,
@@ -419,7 +430,7 @@ export function dataTools(
           return args;
         },
       } : {}),
-      parameters: Type.Unsafe(parameters as TSchema),
+      parameters,
       execute: async (id, args, signal, _onUpdate, context) => {
         if (hasPendingReset?.()) {
           invalidateAnswer();
