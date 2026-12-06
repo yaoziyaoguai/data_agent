@@ -89,7 +89,23 @@ async fn history_readable_cached(
     if !context_authority::has_sources(authority) {
         return Ok(true);
     }
-    let key = fingerprint(authority);
+    // query_results 已由上方 checked.allows(authority, true) 核验，按其余来源指纹去重避免重复查知识依赖。
+    let non_result = [
+        &authority["knowledge"],
+        &authority["knowledge_entries"],
+        &authority["sources"],
+        &authority["memories"],
+        &authority["skills"],
+        &authority["source_skills"],
+        &authority["historical_analyses"],
+    ];
+    if non_result
+        .iter()
+        .all(|v| v.as_array().is_none_or(Vec::is_empty))
+    {
+        return Ok(true);
+    }
+    let key = fingerprint(&json!(non_result));
     if let Some(&cached) = cache.get(&key) {
         return Ok(cached);
     }
@@ -308,9 +324,13 @@ async fn project_output_history_from_tx(
         tx.commit().await?;
         return Ok(states);
     }
-    let local =
-        super::query_workflow::check_local_result_authorities_in_tx(&mut tx, context, &keys)
-            .await?;
+    let local = super::query_workflow::check_local_result_authorities_with_known_cid_in_tx(
+        &mut tx,
+        context,
+        &keys,
+        Some(cid),
+    )
+    .await?;
     tx.commit().await?;
     let mut checked = CheckedTextResults::default();
     checked.finish_with_local(context, local, true).await?;

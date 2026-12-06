@@ -12,6 +12,9 @@ pub use store::release_abandoned_reservations;
 pub async fn ensure_default_trial(pool: &MySqlPool, profile: &ModelProfile) -> Result<()> {
     store::ensure_default_trial(pool, profile).await
 }
+pub async fn ensure_default_trial_in_tx(tx: &mut AppTx<'_>, profile: &ModelProfile) -> Result<()> {
+    store::ensure_default_trial_in_tx(tx, profile).await
+}
 pub async fn configure_trial(pool: &MySqlPool, profile: &ModelProfile) -> Result<()> {
     store::configure_trial(pool, profile).await
 }
@@ -35,14 +38,30 @@ pub async fn reserve_model_call_in_tx(
     run: &LockedRun,
     input: &ReserveModelCall,
 ) -> Result<Value> {
-    store::reserve_model_call(tx, run, input).await
+    store::reserve_model_call(tx, run, None, input).await
+}
+pub async fn reserve_model_call_checked_in_tx(
+    tx: &mut AppTx<'_>,
+    run: &LockedRun,
+    space_id: &str,
+    input: &ReserveModelCall,
+) -> Result<Value> {
+    store::reserve_model_call(tx, run, Some(space_id), input).await
 }
 pub async fn send_model_call_in_tx(
     tx: &mut AppTx<'_>,
     run: &LockedRun,
     input: &SendModelCall,
 ) -> Result<Value> {
-    store::send_model_call(tx, run, input).await
+    store::send_model_call(tx, run, None, input).await
+}
+pub async fn send_model_call_checked_in_tx(
+    tx: &mut AppTx<'_>,
+    run: &LockedRun,
+    space_id: &str,
+    input: &SendModelCall,
+) -> Result<Value> {
+    store::send_model_call(tx, run, Some(space_id), input).await
 }
 pub async fn finalize_model_call_in_tx(
     tx: &mut AppTx<'_>,

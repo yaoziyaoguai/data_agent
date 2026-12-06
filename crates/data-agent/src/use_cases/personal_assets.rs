@@ -37,52 +37,46 @@ pub(super) fn skill_authority(asset: &Value) -> Result<Value> {
     Ok(authority)
 }
 
-pub(super) async fn read_skill_authority_in_tx(
+pub(super) async fn read_skill_authority_with_snapshot_in_tx(
     tx: &mut AppTx<'_>,
     ctx: &AccessContext,
     cid: &str,
     recovery_chain: &str,
-    active_run: Option<&str>,
+    snapshot: Option<&Value>,
 ) -> Result<Value> {
-    let snapshot = match active_run {
-        Some(run_id) => runtime::read_authority_in_tx(tx, run_id).await?,
-        None => None,
+    let references = if let Some(snapshot) = snapshot
+        && let Some(reads) = snapshot.get("active_skill_reads")
+    {
+        let mut references = reads.as_array().ok_or(Error::new("stale_context"))?.clone();
+        // 续聊沿用的 Pi 分支仍留有此前各轮的工具正文，跨轮保留的精读同样要在途核对。
+        for reference in context_authority::items(&snapshot["source_skills"]) {
+            if !references.contains(reference) {
+                references.push(reference.clone());
+            }
+        }
+        references
+    } else {
+        // 旧检查点未分开保存目录和精读，仍沿原回执核对。
+        let mut references = runtime::read_skill_sources_in_tx(tx, cid, recovery_chain).await?;
+        if let Some(snapshot) = snapshot {
+            references.retain(|r| context_authority::items(&snapshot["skills"]).contains(r));
+        }
+        references
     };
-    let references =
-        if let Some(reads) = snapshot.as_ref().and_then(|s| s.get("active_skill_reads")) {
-            let mut references = reads.as_array().ok_or(Error::new("stale_context"))?.clone();
-            // 续聊沿用的 Pi 分支仍留有此前各轮的工具正文，跨轮保留的精读同样要在途核对。
-            if let Some(snapshot) = &snapshot {
-                for reference in context_authority::items(&snapshot["source_skills"]) {
-                    if !references.contains(reference) {
-                        references.push(reference.clone());
-                    }
-                }
-            }
-            references
-        } else {
-            // 旧检查点未分开保存目录和精读，仍沿原回执核对。
-            let mut references = runtime::read_skill_sources_in_tx(tx, cid, recovery_chain).await?;
-            if let Some(snapshot) = &snapshot {
-                references.retain(|r| context_authority::items(&snapshot["skills"]).contains(r));
-            }
-            references
-        };
+    if references.is_empty() {
+        return Ok(context_authority::empty());
+    }
     let ids = references
         .iter()
-        .map(|reference| context_authority::pair(&reference[0], &reference[1]))
+        .map(|r| context_authority::pair(&r[0], &r[1]))
         .collect::<Result<Vec<_>>>()?;
-    let current = assets::read_enabled_in_tx(
-        tx,
-        ctx,
-        &ids.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
-    )
-    .await?;
+    let id_keys: Vec<_> = ids.iter().map(|(id, _)| id.clone()).collect();
+    let current = assets::read_enabled_in_tx(tx, ctx, &id_keys).await?;
     let mut authority = context_authority::empty();
     for ((id, version), reference) in ids.into_iter().zip(references) {
         let asset = current
             .get(&id)
-            .filter(|asset| asset["version"] == version)
+            .filter(|a| a["version"] == version)
             .ok_or(Error::new("stale_context"))?;
         context_authority::merge(&mut authority, &skill_authority(asset)?)?;
         let sources = authority["source_skills"]
@@ -763,19 +757,18 @@ pub(super) async fn read_skill_file_in_tx(
     tx: &mut AppTx<'_>,
     ctx: &AccessContext,
     conv: &crate::modules::conversations::LockedConversation,
-    run: &str,
+    run: &mut runtime::LockedRun,
     path: &str,
     gate: Option<&super::source_limits::SourceGate>,
     checked: &CheckedTextResults,
-) -> Result<Value> {
-    let cid = conv.id.as_str();
+) -> Result<(Value, bool)> {
     let (id, version, file) = assets::skill_files::parse_location(path)?;
     let asset = assets::read_with_sources_in_tx(tx, ctx, id, true).await?;
     if asset["kind"] != "skill" || asset["version"] != version {
         return Err(Error::new("stale_knowledge"));
     }
-    if !assets::selected_in_tx(tx, ctx, cid)
-        .await?
+    let selected = assets::selected_in_tx(tx, ctx, &conv.id).await?;
+    if !selected
         .iter()
         .any(|v| v["id"] == id && v["version"] == version)
     {
@@ -783,10 +776,8 @@ pub(super) async fn read_skill_file_in_tx(
     }
     let authority = authorize_skill_in_tx(tx, ctx, &asset, gate, checked).await?;
     let text = assets::skill_files::content(&asset, file)?;
-    context_authority::record_skill_read_in_tx(tx, run, authority, &asset).await?;
-    assets::record_adoption_in_tx(tx, ctx, run, &asset, "read").await?;
-    Ok(
-        json!({"id":id,"kind":"skill","version":version,"path":path,"text":text,
-        "knowledge_refs":asset["dependencies"]}),
-    )
+    let dirty = context_authority::record_skill_read_snapshot(run, authority, &asset)?;
+    assets::record_adoption_in_tx(tx, ctx, &run.id, &asset, "read").await?;
+    let body = json!({"id":id,"kind":"skill","version":version,"path":path,"text":text,"knowledge_refs":asset["dependencies"]});
+    Ok((body, dirty))
 }

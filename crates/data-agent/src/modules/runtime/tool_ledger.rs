@@ -80,6 +80,22 @@ pub async fn register_named_tool_in_tx(
     Ok(operation)
 }
 
+pub async fn register_tool_full_in_tx(
+    tx: &mut AppTx<'_>,
+    run: &LockedRun,
+    sdk_id: &str,
+    fp: &str,
+    name: &str,
+    task: Option<&(String, u64)>,
+    handoff: Option<&Value>,
+) -> Result<String> {
+    let operation = store::insert_tool_full(tx, run, sdk_id, fp, name, task, handoff).await?;
+    tx.notify(crate::live_changes::Change::Activity {
+        conversation_id: run.conversation_id.clone(),
+    });
+    Ok(operation)
+}
+
 pub(super) fn step_target_ids(tool_name: &str, receipt: Option<&Value>) -> Vec<String> {
     let Some(data) = receipt.and_then(|r| r.get("data")) else {
         return Vec::new();

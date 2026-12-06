@@ -26,32 +26,26 @@ fn unavailable_source(error: &Error) -> bool {
     )
 }
 
-async fn user_source_in_tx(
-    tx: &mut AppTx<'_>,
-    message: &conversations::Message,
-    quote: Option<&str>,
-) -> Result<()> {
+fn user_source(message: &conversations::Message, quote: Option<&str>) -> Result<()> {
     if !message.user_supplied
         || message.disposition == "withdrawn"
         || (quote.is_some()
             && (message.disposition != "pending"
                 || quote.map(str::trim) != Some(message.body.trim())))
-        || conversations::result_query_for_message_in_tx(tx, &message.conversation_id, &message.id)
-            .await?
-            .is_some()
+        || message.result_query_id.is_some()
     {
         return Err(Error::new("invalid_evidence"));
     }
     Ok(())
 }
 
-async fn evidence_in_tx(
+async fn evidence_loaded_in_tx(
     tx: &mut AppTx<'_>,
     ctx: &AccessContext,
     cid: &str,
     requested: &Value,
     saved_refs: bool,
-) -> Result<Value> {
+) -> Result<(Value, std::collections::HashMap<String, Value>)> {
     let mut evidence = Vec::new();
     for requested in requested.as_array().ok_or(Error::new("invalid_evidence"))? {
         let evidence_id = if saved_refs {
@@ -119,7 +113,19 @@ async fn evidence_in_tx(
         }
     }
     super::knowledge::check_refs_in_tx(tx, ctx, &Value::Array(all_refs)).await?;
-    Ok(evidence)
+    Ok((evidence, loaded))
+}
+
+async fn evidence_in_tx(
+    tx: &mut AppTx<'_>,
+    ctx: &AccessContext,
+    cid: &str,
+    requested: &Value,
+    saved_refs: bool,
+) -> Result<Value> {
+    evidence_loaded_in_tx(tx, ctx, cid, requested, saved_refs)
+        .await
+        .map(|(evidence, _)| evidence)
 }
 
 fn assert_evidence_results_checked(
@@ -148,6 +154,66 @@ fn assert_evidence_results_checked(
     Ok(())
 }
 
+pub(super) struct PreparedDraftSources {
+    evidence: Value,
+    local: std::collections::HashMap<context_authority::ResultKey, bool>,
+}
+
+pub(super) async fn prepare_sources_in_tx(
+    tx: &mut AppTx<'_>,
+    ctx: &AccessContext,
+    cid: &str,
+    message: &conversations::Message,
+    recovery_chain: &str,
+    authority_snapshot: Option<&Value>,
+    input: &Value,
+) -> Result<PreparedDraftSources> {
+    user_source(message, Some(text(input, "instruction_quote")?))?;
+    analysis::assert_current_in_tx(
+        tx,
+        cid,
+        text(input, "task_id")?,
+        epoch(text(input, "condition_version")?)?,
+    )
+    .await?;
+    let evidence = evidence_in_tx(tx, ctx, cid, &input["evidence_ids"], false).await?;
+    let evidence_auth = super::analysis_reports::evidence_authority(&evidence)?;
+    let skill_auth = super::personal_assets::read_skill_authority_with_snapshot_in_tx(
+        tx,
+        ctx,
+        cid,
+        recovery_chain,
+        authority_snapshot,
+    )
+    .await?;
+    // evidence_in_tx 已在同一事务内核验全部 evidence 查询的属主、会话可读性与知识引用，
+    // 仅对 skill_auth 中额外出现的结果键补做本地核验，省去重复读查询与遍历知识引用。
+    let evidence_keys = context_authority::result_keys(&evidence_auth, false)?;
+    let skill_keys = context_authority::result_keys(&skill_auth, false)?;
+    let extra_keys: Vec<_> = skill_keys.difference(&evidence_keys).cloned().collect();
+    let mut local = if extra_keys.is_empty() {
+        std::collections::HashMap::with_capacity(evidence_keys.len())
+    } else {
+        super::query_workflow::check_local_result_authorities_in_tx(tx, ctx, &extra_keys).await?
+    };
+    for key in evidence_keys {
+        local.insert(key, true);
+    }
+    Ok(PreparedDraftSources { evidence, local })
+}
+
+pub(super) async fn finish_validate_sources(
+    ctx: &AccessContext,
+    prepared: PreparedDraftSources,
+    checked: &mut super::context_authority::CheckedTextResults,
+) -> Result<Value> {
+    checked
+        .finish_with_local(ctx, prepared.local, false)
+        .await?;
+    assert_evidence_results_checked(&prepared.evidence, checked)?;
+    Ok(prepared.evidence)
+}
+
 pub async fn validate_sources(
     pool: &MySqlPool,
     ctx: &AccessContext,
@@ -160,37 +226,19 @@ pub async fn validate_sources(
     let mut tx = AppTx::begin(pool).await?;
     conversations::assert_readable_in_tx(&mut tx, ctx, cid).await?;
     let message = conversations::read_message_snapshot_in_tx(&mut tx, ctx, cid, message).await?;
-    user_source_in_tx(&mut tx, &message, Some(text(input, "instruction_quote")?)).await?;
-    analysis::assert_current_in_tx(
+    let snapshot = runtime::read_authority_in_tx(&mut tx, run_id).await?;
+    let prepared = prepare_sources_in_tx(
         &mut tx,
+        ctx,
         cid,
-        text(input, "task_id")?,
-        epoch(text(input, "condition_version")?)?,
+        &message,
+        recovery_chain,
+        snapshot.as_ref(),
+        input,
     )
     .await?;
-    let evidence = evidence_in_tx(&mut tx, ctx, cid, &input["evidence_ids"], false).await?;
-    let authorities = [
-        super::analysis_reports::evidence_authority(&evidence)?,
-        super::personal_assets::read_skill_authority_in_tx(
-            &mut tx,
-            ctx,
-            cid,
-            recovery_chain,
-            Some(run_id),
-        )
-        .await?,
-    ];
-    let mut keys = BTreeSet::new();
-    for authority in &authorities {
-        keys.extend(context_authority::result_keys(authority, false)?);
-    }
-    let keys: Vec<_> = keys.into_iter().collect();
-    let local =
-        super::query_workflow::check_local_result_authorities_in_tx(&mut tx, ctx, &keys).await?;
     tx.commit().await?;
-    checked.finish_with_local(ctx, local, false).await?;
-    assert_evidence_results_checked(&evidence, checked)?;
-    Ok(evidence)
+    finish_validate_sources(ctx, prepared, checked).await
 }
 
 pub struct CheckedDraftSources<'a> {
@@ -202,14 +250,16 @@ pub async fn prepare_in_tx(
     tx: &mut AppTx<'_>,
     ctx: &AccessContext,
     conversation: &conversations::LockedConversation,
-    run: &runtime::LockedRun,
+    run: &mut runtime::LockedRun,
     tool: &runtime::LockedTool,
     input: &Value,
     checked: CheckedDraftSources<'_>,
-) -> Result<Value> {
+) -> Result<(Value, bool)> {
     let message = conversations::read_message_in_tx(tx, conversation, &run.message_id).await?;
-    user_source_in_tx(tx, &message, Some(text(input, "instruction_quote")?)).await?;
-    conversations::assert_routed_in_tx(tx, conversation, &run.message_id).await?;
+    user_source(&message, Some(text(input, "instruction_quote")?))?;
+    if message.routing_state != "routed" {
+        return Err(Error::new("message_pending"));
+    }
     if !conversations::message_task_ids_in_tx(tx, conversation, &run.message_id)
         .await?
         .iter()
@@ -225,25 +275,63 @@ pub async fn prepare_in_tx(
         epoch(text(input, "condition_version")?)?,
     )
     .await?;
-    let evidence = evidence_in_tx(tx, ctx, &conversation.id, &input["evidence_ids"], false).await?;
+    let (evidence, loaded_queries) =
+        evidence_loaded_in_tx(tx, ctx, &conversation.id, &input["evidence_ids"], false).await?;
     if evidence != *checked.evidence {
         return Err(Error::new("invalid_evidence"));
     }
-    super::analysis_reports::check_evidence_in_tx(
-        tx,
-        ctx,
-        &conversation.id,
-        &evidence,
-        checked.text_results,
-    )
-    .await?;
+    // 复用 evidence_loaded_in_tx 已核的依据行、查询行与知识引用，只补核条件一致性和平台结果权限，
+    // 消除同事务内第二次读 evidence/queries 与第二次 check_refs_in_tx。
+    let items = evidence.as_array().ok_or(Error::new("invalid_evidence"))?;
+    let mut conditions_cache: std::collections::HashMap<(String, u64), Value> =
+        std::collections::HashMap::new();
+    for item in items {
+        let reference = &item["reference"];
+        let task_id = text(reference, "task_id")?;
+        let cond_ver = epoch(text(reference, "condition_version")?)?;
+        let key = (task_id.to_owned(), cond_ver);
+        let conditions = if let Some(cached) = conditions_cache.get(&key) {
+            cached
+        } else {
+            let loaded = analysis::read_evidence_conditions_in_tx(
+                tx,
+                ctx,
+                &conversation.id,
+                task_id,
+                cond_ver,
+            )
+            .await?;
+            conditions_cache.entry(key).or_insert(loaded)
+        };
+        if *conditions != item["conditions"] {
+            return Err(Error::new("invalid_evidence"));
+        }
+        for dependency in item["validated_sources"]["result_dependencies"]
+            .as_array()
+            .ok_or(Error::new("invalid_evidence"))?
+        {
+            let qid = text(dependency, "query_id")?;
+            let query = &loaded_queries[qid];
+            if !checked.text_results.allows_query(qid)
+                || !checked
+                    .text_results
+                    .allows(&context_authority::from_sources(query)?, false)
+            {
+                return Err(Error::new("stale_context"));
+            }
+        }
+    }
     let sources = super::analysis_reports::sources(&evidence)?;
-    let mut authority = super::personal_assets::read_skill_authority_in_tx(
+    let declared = context_authority::from_sources(&sources)?;
+    if !checked.text_results.allows(&declared, false) {
+        return Err(Error::new("stale_context"));
+    }
+    let mut authority = super::personal_assets::read_skill_authority_with_snapshot_in_tx(
         tx,
         ctx,
         &conversation.id,
         &run.recovery_chain_id,
-        Some(&run.id),
+        run.authority_snapshot.as_ref(),
     )
     .await?;
     context_authority::validate_in_tx(
@@ -253,7 +341,6 @@ pub async fn prepare_in_tx(
         AuthorityUse::Text(checked.text_results),
     )
     .await?;
-    let declared = context_authority::from_sources(&sources)?;
     for reference in context_authority::items(&declared["query_results"]) {
         if !context_authority::items(&authority["source_query_results"]).contains(reference) {
             authority["source_query_results"]
@@ -266,9 +353,7 @@ pub async fn prepare_in_tx(
         || !context_authority::items(&authority["source_query_results"]).is_empty())
         .then(|| json!({"source_skills": authority["source_skills"], "source_query_results": authority["source_query_results"]}));
     let references = json!(
-        evidence
-            .as_array()
-            .ok_or(crate::types::Error::new("invalid_input"))?
+        items
             .iter()
             .map(|item| item["reference"].clone())
             .collect::<Vec<_>>()
@@ -288,13 +373,8 @@ pub async fn prepare_in_tx(
         skill_sources.as_ref(),
     )
     .await?;
-    super::context_authority::merge_run_in_tx(
-        tx,
-        &run.id,
-        &super::context_authority::from_sources(&sources)?,
-    )
-    .await?;
-    Ok(reference)
+    let dirty = context_authority::merge_run_snapshot(run, &declared)?;
+    Ok((reference, dirty))
 }
 
 async fn check_pending_in_tx(
@@ -317,7 +397,7 @@ async fn check_pending_in_tx(
     } else {
         conversations::read_message_snapshot_in_tx(tx, ctx, cid, mid).await?
     };
-    user_source_in_tx(tx, &message, None).await?;
+    user_source(&message, None)?;
     let task = analysis::read_task_in_tx(tx, cid, text(reference, "task_id")?).await?;
     if task["condition_version"] != reference["condition_version"] || task["lifecycle"] != "active"
     {

@@ -26,13 +26,23 @@ pub(in crate::modules::runtime) async fn issue_call(
 ) -> Result<()> {
     tx.assert_snapshot(&run.transaction_id)?;
     tx.lock_rank(3)?;
-    if sqlx::query("SELECT id FROM model_call_attempts WHERE id=? FOR UPDATE")
-        .bind(attempt)
-        .fetch_optional(tx.connection())
-        .await?
-        .is_some()
-    {
-        return Err(Error::new("idempotency_conflict"));
+    // 直接插入调用身份并用唯一键(1062)捕获重放冲突，省去预查 SELECT；后续预算校验失败会回滚整笔事务。
+    let inserted = sqlx::query(
+        "INSERT INTO model_call_attempts(id,budget_scope_id,run_id,state) VALUES(?,?,?,'issued')",
+    )
+    .bind(attempt)
+    .bind(&run.budget_scope_id)
+    .bind(&run.id)
+    .execute(tx.connection())
+    .await;
+    if let Err(error) = inserted {
+        if error.as_database_error().is_some_and(|e| {
+            e.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+                .is_some_and(|e| e.number() == 1062)
+        }) {
+            return Err(Error::new("idempotency_conflict"));
+        }
+        return Err(error.into());
     }
     tx.lock_rank(6)?;
     let budget = sqlx::query("SELECT * FROM budget_scopes WHERE id=? FOR UPDATE")
@@ -51,14 +61,6 @@ pub(in crate::modules::runtime) async fn issue_call(
     {
         return Err(Error::new("budget_exhausted"));
     }
-    sqlx::query(
-        "INSERT INTO model_call_attempts(id,budget_scope_id,run_id,state) VALUES(?,?,?,'issued')",
-    )
-    .bind(attempt)
-    .bind(&run.budget_scope_id)
-    .bind(&run.id)
-    .execute(tx.connection())
-    .await?;
     sqlx::query("UPDATE budget_scopes SET issued_calls=issued_calls+1 WHERE id=?")
         .bind(&run.budget_scope_id)
         .execute(tx.connection())

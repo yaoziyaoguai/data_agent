@@ -239,6 +239,19 @@ pub(super) async fn ensure_default_trial(
     Ok(())
 }
 
+pub(super) async fn ensure_default_trial_in_tx(
+    tx: &mut AppTx<'_>,
+    profile: &crate::contracts::generated::ModelProfile,
+) -> Result<()> {
+    let configuration = serde_json::to_value(profile).map_err(|_| Error::new("invalid_input"))?;
+    sqlx::query("INSERT INTO model_trials(id,configuration_fingerprint,call_limit,cost_limit_micros,expires_at) VALUES(?,?,NULL,NULL,NULL) ON DUPLICATE KEY UPDATE id=id")
+        .bind(&profile.trial_id)
+        .bind(crate::types::fingerprint(&configuration))
+        .execute(tx.connection())
+        .await?;
+    Ok(())
+}
+
 pub(super) async fn configure_trial(
     pool: &MySqlPool,
     profile: &crate::contracts::generated::ModelProfile,
@@ -299,6 +312,7 @@ async fn configure_budget(
 pub(super) async fn reserve_model_call(
     tx: &mut AppTx<'_>,
     run: &LockedRun,
+    space_id: Option<&str>,
     input: &crate::contracts::generated::ReserveModelCall,
 ) -> Result<Value> {
     tx.assert_snapshot(&run.transaction_id)?;
@@ -314,6 +328,12 @@ pub(super) async fn reserve_model_call(
                 .is_some_and(|e| e.number() == 1062)
         }) {
             return Err(error.into());
+        }
+        if let Some(space) = space_id {
+            let profile = read_budget_profile_in_tx(tx, &run.budget_scope_id)
+                .await?
+                .ok_or(Error::new("model_unavailable"))?;
+            super::super::model_configuration::assert_active_in_tx(tx, space, &profile).await?;
         }
         let row = sqlx::query("SELECT * FROM model_call_attempts WHERE id=? FOR UPDATE")
             .bind(&input.call_attempt_id)
@@ -340,9 +360,16 @@ pub(super) async fn reserve_model_call(
         .await?;
     let value = scope
         .get::<Option<sqlx::types::Json<Value>>, _>("model_profile")
-        .ok_or(Error::new("not_available"))?;
+        .ok_or(Error::new(if space_id.is_some() {
+            "model_unavailable"
+        } else {
+            "not_available"
+        }))?;
     let profile: crate::contracts::generated::ModelProfile =
         crate::contracts::decode("ModelProfile", value.0)?;
+    if let Some(space) = space_id {
+        super::super::model_configuration::assert_active_in_tx(tx, space, &profile).await?;
+    }
     if input.input_tokens_upper != profile.input_limit
         || input.output_tokens_max == 0
         || input.output_tokens_max > profile.output_limit
@@ -354,11 +381,6 @@ pub(super) async fn reserve_model_call(
         input.input_tokens_upper as u64,
         input.output_tokens_max as u64,
     )?;
-    sqlx::query("UPDATE model_call_attempts SET reserved_micros=? WHERE id=?")
-        .bind(reservation)
-        .bind(&input.call_attempt_id)
-        .execute(tx.connection())
-        .await?;
     if scope
         .get::<Option<u32>, _>("call_limit")
         .is_some_and(|limit| scope.get::<u32, _>("issued_calls") >= limit)
@@ -368,11 +390,15 @@ pub(super) async fn reserve_model_call(
     if scope.get::<u8, _>("model_failure_streak") >= 3 {
         return Err(Error::new("model_retry_exhausted"));
     }
-    sqlx::query("UPDATE model_call_attempts SET scope_call_sequence=? WHERE id=?")
-        .bind(scope.get::<u32, _>("issued_calls") + 1)
-        .bind(&input.call_attempt_id)
-        .execute(tx.connection())
-        .await?;
+    // 合并预留金额与调用序号为单次 UPDATE，减少一次模型调用账本写往返。
+    sqlx::query(
+        "UPDATE model_call_attempts SET reserved_micros=?,scope_call_sequence=? WHERE id=?",
+    )
+    .bind(reservation)
+    .bind(scope.get::<u32, _>("issued_calls") + 1)
+    .bind(&input.call_attempt_id)
+    .execute(tx.connection())
+    .await?;
     tx.lock_rank(7)?;
     let trial = sqlx::query(
         "SELECT *,(expires_at IS NULL OR expires_at>UTC_TIMESTAMP(3)) AS valid FROM model_trials WHERE id=? FOR UPDATE",
@@ -406,12 +432,41 @@ pub(super) async fn reserve_model_call(
 pub(super) async fn send_model_call(
     tx: &mut AppTx<'_>,
     run: &LockedRun,
+    space_id: Option<&str>,
     input: &crate::contracts::generated::SendModelCall,
 ) -> Result<Value> {
     tx.assert_snapshot(&run.transaction_id)?;
     tx.lock_rank(3)?;
     let row=sqlx::query("SELECT *,permit_expires_at>UTC_TIMESTAMP(3) AS valid FROM model_call_attempts WHERE id=? AND run_id=? FOR UPDATE")
-        .bind(&input.call_attempt_id).bind(&run.id).fetch_optional(tx.connection()).await?.ok_or(Error::new("not_available"))?;
+        .bind(&input.call_attempt_id).bind(&run.id).fetch_optional(tx.connection()).await?;
+    let Some(row) = row else {
+        if let Some(space) = space_id {
+            let profile = read_budget_profile_in_tx(tx, &run.budget_scope_id)
+                .await?
+                .ok_or(Error::new("model_unavailable"))?;
+            super::super::model_configuration::assert_active_in_tx(tx, space, &profile).await?;
+        }
+        return Err(Error::new("not_available"));
+    };
+    tx.lock_rank(6)?;
+    let scope = sqlx::query(
+        "SELECT model_profile,model_failure_streak FROM budget_scopes WHERE id=? FOR UPDATE",
+    )
+    .bind(&run.budget_scope_id)
+    .fetch_one(tx.connection())
+    .await?;
+    let profile_json = scope
+        .get::<Option<sqlx::types::Json<Value>>, _>("model_profile")
+        .ok_or(Error::new(if space_id.is_some() {
+            "model_unavailable"
+        } else {
+            "not_available"
+        }))?;
+    let profile: crate::contracts::generated::ModelProfile =
+        crate::contracts::decode("ModelProfile", profile_json.0)?;
+    if let Some(space) = space_id {
+        super::super::model_configuration::assert_active_in_tx(tx, space, &profile).await?;
+    }
     if row
         .get::<Option<String>, _>("parameters_fingerprint")
         .as_deref()
@@ -426,15 +481,7 @@ pub(super) async fn send_model_call(
     if row.get::<i64, _>("valid") == 0 {
         return Err(Error::new("budget_exhausted"));
     }
-    tx.lock_rank(6)?;
-    let profile = read_budget_profile_in_tx(tx, &run.budget_scope_id)
-        .await?
-        .ok_or(Error::new("not_available"))?;
-    let failures: u8 =
-        sqlx::query_scalar("SELECT model_failure_streak FROM budget_scopes WHERE id=? FOR UPDATE")
-            .bind(&run.budget_scope_id)
-            .fetch_one(tx.connection())
-            .await?;
+    let failures: u8 = scope.get("model_failure_streak");
     if failures >= 3 {
         return Err(Error::new("model_retry_exhausted"));
     }
@@ -503,20 +550,30 @@ pub(super) async fn finalize_model_call(
     if state != "issued" && state != "unknown" {
         return Err(Error::new("version_conflict"));
     }
-    // 依实际调用顺序重算最近结果；晚到失败不能漏计，晚到成功也不能清掉新失败。
-    if recorded_outcome.is_none()
+    // 依实际调用顺序重算最近结果；查询同时并入当前 attempt，免去单独预写 outcome 的 UPDATE。
+    let next_failures = if recorded_outcome.is_none()
         && let Some(outcome) = outcome
     {
-        sqlx::query("UPDATE model_call_attempts SET outcome=? WHERE id=?")
-            .bind(outcome)
+        let recent = sqlx::query("SELECT id,outcome FROM model_call_attempts WHERE budget_scope_id=? AND scope_call_sequence IS NOT NULL AND (outcome IS NOT NULL OR id=?) ORDER BY scope_call_sequence DESC LIMIT 3 FOR UPDATE")
+            .bind(&run.budget_scope_id)
             .bind(&input.call_attempt_id)
-            .execute(tx.connection())
+            .fetch_all(tx.connection())
             .await?;
-        let recent = sqlx::query("SELECT outcome FROM model_call_attempts WHERE budget_scope_id=? AND scope_call_sequence IS NOT NULL AND outcome IS NOT NULL ORDER BY scope_call_sequence DESC LIMIT 3 FOR UPDATE")
-            .bind(&run.budget_scope_id).fetch_all(tx.connection()).await?;
         let mut failures = 0_u8;
         for call in recent {
-            match call.get::<Option<String>, _>("outcome").as_deref() {
+            let call_id: String = call.get("id");
+            let effective = if call_id == input.call_attempt_id {
+                Some(outcome)
+            } else {
+                call.get::<Option<String>, _>("outcome")
+                    .as_deref()
+                    .map(|s| match s {
+                        "transient_error" => "transient_error",
+                        "permanent_error" => "permanent_error",
+                        _ => "success",
+                    })
+            };
+            match effective {
                 Some("transient_error") => failures += 1,
                 Some("permanent_error") => {
                     failures = 3;
@@ -525,24 +582,55 @@ pub(super) async fn finalize_model_call(
                 _ => break,
             }
         }
-        tx.lock_rank(6)?;
+        Some(failures)
+    } else {
+        None
+    };
+    let pending_outcome = if recorded_outcome.is_none() {
+        outcome
+    } else {
+        None
+    };
+    let Some(usage_obj) = input.usage.as_ref() else {
+        if let Some(failures) = next_failures {
+            tx.lock_rank(6)?;
+            sqlx::query("UPDATE budget_scopes SET model_failure_streak=? WHERE id=?")
+                .bind(failures)
+                .bind(&run.budget_scope_id)
+                .execute(tx.connection())
+                .await?;
+        }
+        sqlx::query(
+            "UPDATE model_call_attempts SET outcome=COALESCE(outcome,?),state='unknown' WHERE id=?",
+        )
+        .bind(pending_outcome)
+        .bind(&input.call_attempt_id)
+        .execute(tx.connection())
+        .await?;
+        return Ok(json!({"state":"unknown","send_allowed":false}));
+    };
+    tx.lock_rank(6)?;
+    // 单次锁定 budget_scopes 同取 model_profile 与 model_failure_streak，未变化时跳过写回。
+    let scope = sqlx::query(
+        "SELECT model_profile,model_failure_streak FROM budget_scopes WHERE id=? FOR UPDATE",
+    )
+    .bind(&run.budget_scope_id)
+    .fetch_one(tx.connection())
+    .await?;
+    if let Some(failures) = next_failures
+        && failures != scope.get::<u8, _>("model_failure_streak")
+    {
         sqlx::query("UPDATE budget_scopes SET model_failure_streak=? WHERE id=?")
             .bind(failures)
             .bind(&run.budget_scope_id)
             .execute(tx.connection())
             .await?;
     }
-    let Some(usage) = input.usage.as_ref() else {
-        sqlx::query("UPDATE model_call_attempts SET state='unknown' WHERE id=?")
-            .bind(&input.call_attempt_id)
-            .execute(tx.connection())
-            .await?;
-        return Ok(json!({"state":"unknown","send_allowed":false}));
-    };
-    tx.lock_rank(6)?;
-    let profile = read_budget_profile_in_tx(tx, &run.budget_scope_id)
-        .await?
+    let profile_json = scope
+        .get::<Option<sqlx::types::Json<Value>>, _>("model_profile")
         .ok_or(Error::new("not_available"))?;
+    let profile: crate::contracts::generated::ModelProfile =
+        crate::contracts::decode("ModelProfile", profile_json.0)?;
     tx.lock_rank(7)?;
     let trial = sqlx::query(
         "SELECT spent_micros,cost_limit_micros FROM model_trials WHERE id=? FOR UPDATE",
@@ -552,17 +640,17 @@ pub(super) async fn finalize_model_call(
     .await?;
     let cost = model_cost(
         &profile,
-        usage.input_tokens as u64,
-        usage.output_tokens as u64,
+        usage_obj.input_tokens as u64,
+        usage_obj.output_tokens as u64,
     )?;
     let next_spent = trial.get::<u64, _>("spent_micros").saturating_add(cost);
     let cost_exceeded = trial
         .get::<Option<u64>, _>("cost_limit_micros")
         .is_some_and(|limit| next_spent > limit);
     let exceeds = cost_exceeded
-        || i64::from(usage.input_tokens)
+        || i64::from(usage_obj.input_tokens)
             > row.get::<Option<u32>, _>("input_tokens_upper").unwrap_or(0) as i64
-        || i64::from(usage.output_tokens)
+        || i64::from(usage_obj.output_tokens)
             > row.get::<Option<u32>, _>("output_tokens_max").unwrap_or(0) as i64;
     let reservation = if row.get::<i64, _>("reservation_released") != 0 {
         0
@@ -573,11 +661,12 @@ pub(super) async fn finalize_model_call(
     sqlx::query("UPDATE model_trials SET spent_micros=spent_micros+?,reserved_micros=reserved_micros-?,state=IF(?,'breached',state) WHERE id=?")
         .bind(cost).bind(reservation).bind(exceeds).bind(&profile.trial_id).execute(tx.connection()).await?;
     sqlx::query(
-        "UPDATE model_call_attempts SET state='settled',actual_micros=?,usage_json=? WHERE id=?",
+        "UPDATE model_call_attempts SET outcome=COALESCE(outcome,?),state='settled',actual_micros=?,usage_json=? WHERE id=?",
     )
+    .bind(pending_outcome)
     .bind(cost)
     .bind(sqlx::types::Json(
-        serde_json::to_value(usage).map_err(|_| Error::new("invalid_input"))?,
+        usage.ok_or(Error::new("invalid_input"))?,
     ))
     .bind(&input.call_attempt_id)
     .execute(tx.connection())

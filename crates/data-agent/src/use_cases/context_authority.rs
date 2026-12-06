@@ -49,14 +49,15 @@ pub(super) fn has_sources(snapshot: &Value) -> bool {
         .any(|key| !items(&snapshot[key]).is_empty())
 }
 
-fn push(snapshot: &mut Value, bucket: &str, reference: Value) -> Result<()> {
+fn push(snapshot: &mut Value, bucket: &str, reference: Value) -> Result<bool> {
     let list = snapshot[bucket]
         .as_array_mut()
         .ok_or(Error::new("stale_context"))?;
     if !list.contains(&reference) {
         list.push(reference);
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 pub(super) fn knowledge_paths(snapshot: &Value) -> impl Iterator<Item = (&Value, &Value, &str)> {
@@ -75,9 +76,14 @@ pub(super) fn knowledge_paths(snapshot: &Value) -> impl Iterator<Item = (&Value,
 }
 
 pub fn merge(snapshot: &mut Value, dependencies: &Value) -> Result<()> {
+    merge_changed(snapshot, dependencies).map(|_| ())
+}
+
+pub(super) fn merge_changed(snapshot: &mut Value, dependencies: &Value) -> Result<bool> {
     if !complete(snapshot) || !complete(dependencies) {
         return Err(Error::new("stale_context"));
     }
+    let mut changed = false;
     // 新旧快照合并前补上旧整对象标记，避免新精读路径收窄历史范围。
     let whole = [&*snapshot, dependencies]
         .into_iter()
@@ -88,33 +94,41 @@ pub fn merge(snapshot: &mut Value, dependencies: &Value) -> Result<()> {
     for bucket in BUCKETS {
         if snapshot[bucket].is_null() {
             snapshot[bucket] = json!([]);
+            changed = true;
         }
         for reference in items(&dependencies[bucket]) {
-            push(snapshot, bucket, reference.clone())?;
+            changed |= push(snapshot, bucket, reference.clone())?;
         }
     }
     if snapshot.get("active_skill_reads").is_some() {
         for reference in items(&dependencies["active_skill_reads"]) {
-            push(snapshot, "active_skill_reads", reference.clone())?;
+            changed |= push(snapshot, "active_skill_reads", reference.clone())?;
         }
     }
     for reference in whole {
-        push(snapshot, "knowledge_entries", reference)?;
+        changed |= push(snapshot, "knowledge_entries", reference)?;
     }
     if let Some(previews) = dependencies.get("skill_preview_sources") {
-        merge_skill_preview_sources(snapshot, previews)?;
+        changed |= merge_skill_preview_sources_changed(snapshot, previews)?;
     }
-    snapshot["dependency_schema"] = json!(6);
-    Ok(())
+    if snapshot["dependency_schema"] != json!(6) {
+        snapshot["dependency_schema"] = json!(6);
+        changed = true;
+    }
+    Ok(changed)
 }
 
 pub(super) fn merge_skill_preview_sources(snapshot: &mut Value, sources: &Value) -> Result<()> {
+    merge_skill_preview_sources_changed(snapshot, sources).map(|_| ())
+}
+
+fn merge_skill_preview_sources_changed(snapshot: &mut Value, sources: &Value) -> Result<bool> {
     let preview = snapshot
         .as_object_mut()
         .ok_or(Error::new("stale_context"))?
         .entry("skill_preview_sources")
         .or_insert_with(empty);
-    merge(preview, sources)
+    merge_changed(preview, sources)
 }
 
 pub(super) fn including_skill_previews(snapshot: &Value) -> Result<Cow<'_, Value>> {
@@ -665,9 +679,14 @@ pub async fn validate_in_tx(
 }
 
 pub async fn generated_text_authority_in_tx(tx: &mut AppTx<'_>, run: &str) -> Result<Value> {
-    let mut snapshot = runtime::read_authority_in_tx(tx, run)
-        .await?
-        .filter(complete)
+    let snapshot = runtime::read_authority_in_tx(tx, run).await?;
+    generated_text_authority_from_snapshot(snapshot.as_ref())
+}
+
+pub fn generated_text_authority_from_snapshot(snapshot: Option<&Value>) -> Result<Value> {
+    let mut snapshot = snapshot
+        .filter(|s| complete(s))
+        .cloned()
         .ok_or(Error::new("stale_context"))?;
     exclude_skill_previews(&mut snapshot);
     Ok(snapshot)
@@ -697,34 +716,44 @@ pub(super) fn start_input_skill_reads(snapshot: &mut Value) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn record_skill_read_in_tx(
-    tx: &mut AppTx<'_>,
-    run: &str,
-    mut authority: Value,
-    asset: &Value,
-) -> Result<()> {
-    let reference = json!([asset["id"], asset["version"]]);
-    push(&mut authority, "source_skills", reference.clone())?;
-    authority["active_skill_reads"] = json!([reference]);
-    merge_run_in_tx(tx, run, &authority).await
-}
-
 pub async fn merge_run_in_tx(tx: &mut AppTx<'_>, run: &str, dependencies: &Value) -> Result<()> {
-    if let Some(mut snapshot) = runtime::read_authority_in_tx(tx, run).await? {
-        merge(&mut snapshot, dependencies)?;
+    if let Some(mut snapshot) = runtime::read_authority_in_tx(tx, run).await?
+        && merge_changed(&mut snapshot, dependencies)?
+    {
         runtime::save_authority_in_tx(tx, run, &snapshot).await?;
     }
     Ok(())
 }
 
-pub async fn extend_run_in_tx(tx: &mut AppTx<'_>, run: &str, data: &Value) -> Result<()> {
-    let mut snapshot = empty();
-    observe(&mut snapshot, data)?;
-    // 工具回执不含可登记来源时跳过读写 agent_runs 与 pi_checkpoints，减少 3 条 SQL。
-    if !has_sources(&snapshot) {
-        return Ok(());
+// 复用已锁定的 LockedRun.authority_snapshot 原地合并，供单事务多次来源变更最终一次落盘。
+pub(super) fn merge_run_snapshot(run: &mut runtime::LockedRun, deps: &Value) -> Result<bool> {
+    let Some(snapshot) = run.authority_snapshot.as_mut() else {
+        return Ok(false);
+    };
+    merge_changed(snapshot, deps)
+}
+
+pub(super) fn observe_into_run_snapshot(
+    run: &mut runtime::LockedRun,
+    data: &Value,
+) -> Result<bool> {
+    let mut observed = empty();
+    observe(&mut observed, data)?;
+    if !has_sources(&observed) {
+        return Ok(false);
     }
-    merge_run_in_tx(tx, run, &snapshot).await
+    merge_run_snapshot(run, &observed)
+}
+
+pub(super) fn record_skill_read_snapshot(
+    run: &mut runtime::LockedRun,
+    mut authority: Value,
+    asset: &Value,
+) -> Result<bool> {
+    let reference = json!([asset["id"], asset["version"]]);
+    push(&mut authority, "source_skills", reference.clone())?;
+    authority["active_skill_reads"] = json!([reference]);
+    merge_run_snapshot(run, &authority)
 }
 
 #[cfg(test)]

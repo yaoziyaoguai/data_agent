@@ -76,6 +76,40 @@ where
     }
 }
 
+/// 仅执行顶层 JSON Schema 校验并解码轻量请求头，跳过 50KB+ checkpoint/arguments 的生成结构体全量反序列化。
+pub(crate) struct ValidatedRawBody<H> {
+    pub header: H,
+    pub raw: Value,
+}
+
+impl<H> FromRequest<State> for ValidatedRawBody<H>
+where
+    H: RequestContract,
+{
+    type Rejection = Response;
+
+    async fn from_request(request: Request, state: &State) -> Result<Self, Self::Rejection> {
+        precheck_auth(state, request.uri().path(), request.headers())
+            .map_err(|error| crate::routes::failure(error).into_response())?;
+        let Json(raw) = Json::<Value>::from_request(request, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        contracts::validate(H::SCHEMA, &raw)
+            .map_err(|error| crate::routes::failure(error).into_response())?;
+        let header = H::deserialize(&raw)
+            .map_err(|_| crate::routes::failure(Error::new("invalid_input")).into_response())?;
+        Ok(Self { header, raw })
+    }
+}
+
+impl RequestContract for data_agent::use_cases::data_tools::DataToolHeader {
+    const SCHEMA: &'static str = "DataToolInvocation";
+}
+
+impl RequestContract for data_agent::use_cases::finish_run::FinishRunHeader {
+    const SCHEMA: &'static str = "FinishRun";
+}
+
 pub(crate) struct ContractQuery<T>(pub T);
 
 impl<T> FromRequestParts<State> for ContractQuery<T>

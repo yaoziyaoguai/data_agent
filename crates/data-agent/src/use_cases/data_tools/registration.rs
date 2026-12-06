@@ -226,10 +226,10 @@ pub(super) async fn protect_query_result_in_tx(
     ctx: &AccessContext,
     _conv: &crate::modules::conversations::LockedConversation,
     cid: &str,
-    run_id: &str,
+    run: &mut runtime::LockedRun,
     data: &mut Value,
     text_results: &super::super::context_authority::CheckedTextResults,
-) -> Result<()> {
+) -> Result<bool> {
     let queries: Vec<&mut Value> = if data["queries"].is_array() {
         data["queries"]
             .as_array_mut()
@@ -241,19 +241,20 @@ pub(super) async fn protect_query_result_in_tx(
     } else {
         Vec::new()
     };
+    let mut dirty = false;
     for query in queries {
         let authority =
             super::super::query_workflow::protect_text_in_tx(tx, ctx, cid, query, text_results)
                 .await?;
-        super::super::context_authority::merge_run_in_tx(tx, run_id, &authority).await?;
+        dirty |= super::super::context_authority::merge_run_snapshot(run, &authority)?;
     }
-    Ok(())
+    Ok(dirty)
 }
 pub(super) async fn replay_receipt_in_tx(
     tx: &mut AppTx<'_>,
     ctx: &AccessContext,
     conv: &crate::modules::conversations::LockedConversation,
-    run_id: &str,
+    run: &mut runtime::LockedRun,
     name: &str,
     tool: &runtime::LockedTool,
     text_results: &super::super::context_authority::CheckedTextResults,
@@ -264,6 +265,7 @@ pub(super) async fn replay_receipt_in_tx(
         .as_ref()
         .ok_or(Error::new("invalid_evidence"))?;
     let mut receipt = replay_receipt(name, receipt.clone())?;
+    let mut authority_dirty = false;
     if matches!(name, "present_analysis_answer" | "prepare_analysis_answer")
         && tool.state == "succeeded"
         && let Some(owner) = super::super::task_answers::candidate_task_ref(tool, &receipt)?
@@ -295,19 +297,13 @@ pub(super) async fn replay_receipt_in_tx(
         }
     }
     if matches!(name, "request_query" | "execute_query") {
-        protect_query_result_in_tx(
-            tx,
-            ctx,
-            conv,
-            cid,
-            run_id,
-            &mut receipt["data"],
-            text_results,
-        )
-        .await?;
+        authority_dirty |=
+            protect_query_result_in_tx(tx, ctx, conv, cid, run, &mut receipt["data"], text_results)
+                .await?;
     }
     if name == "update_analysis_task" {
-        super::super::context_authority::extend_run_in_tx(tx, run_id, &receipt["data"]).await?;
+        authority_dirty |=
+            super::super::context_authority::observe_into_run_snapshot(run, &receipt["data"])?;
     }
     if matches!(name, "present_analysis_answer" | "prepare_analysis_answer")
         && receipt["data"]["error"].is_null()
@@ -317,7 +313,7 @@ pub(super) async fn replay_receipt_in_tx(
             tx,
             ctx,
             cid,
-            run_id,
+            &run.id,
             &receipt["data"],
             text_results,
         )
@@ -350,8 +346,8 @@ pub(super) async fn replay_receipt_in_tx(
         let authority =
             super::super::personal_assets::validate_skill_in_tx(tx, ctx, &asset, text_results)
                 .await?;
-        super::super::context_authority::record_skill_read_in_tx(tx, run_id, authority, &asset)
-            .await?;
+        authority_dirty |=
+            super::super::context_authority::record_skill_read_snapshot(run, authority, &asset)?;
     }
     if name == "manage_personal_asset" && receipt["data"]["kind"] == "memory" {
         let data = &receipt["data"];
@@ -375,7 +371,8 @@ pub(super) async fn replay_receipt_in_tx(
             false
         };
         if available {
-            super::super::context_authority::extend_run_in_tx(tx, run_id, &receipt["data"]).await?;
+            authority_dirty |=
+                super::super::context_authority::observe_into_run_snapshot(run, &receipt["data"])?;
         } else {
             receipt["data"] = json!({"id":data["id"],"version":data["version"],"state":current["state"],"text_unavailable":true});
         }
@@ -401,6 +398,9 @@ pub(super) async fn replay_receipt_in_tx(
             .await
             .map_err(map_stale)?;
     }
+    if authority_dirty && let Some(snapshot) = run.authority_snapshot.clone() {
+        runtime::save_run_authority_in_tx(tx, run, snapshot).await?;
+    }
     Ok(receipt)
 }
 pub(super) fn can_replay_receipt(name: &str) -> bool {
@@ -419,6 +419,27 @@ pub(super) fn can_replay_receipt(name: &str) -> bool {
             | "prepare_skill_draft"
     )
 }
+/// DataToolInvocation 请求的轻量头结构：经 JSON Schema 全量校验后仅解出 4 个路由/幂等字段，
+/// 跳过 50KB–500KB `checkpoint` 与 `arguments` 的无谓结构化深拷贝。
+#[derive(serde::Deserialize)]
+pub struct DataToolHeader {
+    pub run_id: String,
+    pub lease_epoch: String,
+    pub sdk_tool_call_id: String,
+    pub tool_name: contracts::generated::ToolName,
+}
+
+impl DataToolHeader {
+    pub(super) fn from_invocation(request: &contracts::generated::DataToolInvocation) -> Self {
+        Self {
+            run_id: request.run_id.clone(),
+            lease_epoch: request.lease_epoch.clone(),
+            sdk_tool_call_id: request.sdk_tool_call_id.clone(),
+            tool_name: request.tool_name.clone(),
+        }
+    }
+}
+
 pub async fn recorded_rejection(
     pool: &MySqlPool,
     ctx: &AccessContext,
@@ -443,6 +464,23 @@ pub async fn recorded_rejection_validated_with_cid(
     ctx: &AccessContext,
     cid: &str,
     request: &contracts::generated::DataToolInvocation,
+    input: Value,
+) -> Result<Value> {
+    recorded_rejection_raw_with_cid(
+        pool,
+        ctx,
+        cid,
+        &DataToolHeader::from_invocation(request),
+        input,
+    )
+    .await
+}
+
+pub async fn recorded_rejection_raw_with_cid(
+    pool: &MySqlPool,
+    ctx: &AccessContext,
+    cid: &str,
+    request: &DataToolHeader,
     input: Value,
 ) -> Result<Value> {
     let name = text(&input, "tool_name")?;
@@ -486,7 +524,24 @@ pub async fn register_validated_with_cid(
     request: &contracts::generated::DataToolInvocation,
     input: Value,
 ) -> Result<Value> {
-    let name = text(&input, "tool_name")?;
+    register_raw_with_cid(
+        pool,
+        ctx,
+        cid,
+        &DataToolHeader::from_invocation(request),
+        input,
+    )
+    .await
+}
+
+pub async fn register_raw_with_cid(
+    pool: &MySqlPool,
+    ctx: &AccessContext,
+    cid: &str,
+    request: &DataToolHeader,
+    mut input: Value,
+) -> Result<Value> {
+    let name = text(&input, "tool_name")?.to_owned();
     let mut tx = AppTx::begin(pool).await?;
     let conv = conversations::lock_conversation_in_tx(&mut tx, ctx, cid).await?;
     conversations::assert_turn_in_tx(&tx, &conv, &request.run_id, epoch(&request.lease_epoch)?)?;
@@ -504,54 +559,57 @@ pub async fn register_validated_with_cid(
         if run.tool_contract_version != 2 {
             return Err(Error::new("invalid_input"));
         }
-        contracts::validate(input_schema(name)?, &input["arguments"])?;
+        contracts::validate(input_schema(&name)?, &input["arguments"])?;
         let handoff =
             super::super::task_answers::register_in_tx(&mut tx, &conv, &run, &input).await?;
-        let operation =
-            runtime::register_named_tool_in_tx(&mut tx, &run, &request.sdk_tool_call_id, &fp, name)
-                .await?;
         let args = &input["arguments"];
-        let mut task = conversations::active_task_ref_in_tx(&mut tx, &conv).await?;
         let target = args["task_id"]
             .as_str()
             .or_else(|| args["task_ref"]["task_id"].as_str());
         // 定稿route属于原任务；普通route和其他显式目标沿真实对象归属，不猜活动任务。
-        if name == "update_analysis_task"
+        let task = if name == "update_analysis_task"
             && (matches!(args["action"].as_str(), Some("create" | "split"))
                 || (args["action"] != "route" && args["task_id"].is_null()))
         {
-            task = None;
-        } else if args["finalize_current_answer"] != true {
-            if let Some(id) = target {
-                task = match analysis::read_task_in_tx(&mut tx, cid, id).await {
-                    Ok(current) => {
-                        Some((id.to_owned(), epoch(text(&current, "condition_version")?)?))
-                    }
-                    Err(error) if error.code == "not_available" => None,
-                    Err(error) => return Err(error),
-                };
-            } else if let Some(query) = args["query_id"].as_str() {
-                task = match queries::read_in_tx(&mut tx, ctx, query).await {
-                    Ok(current) if current["conversation_id"] == cid => Some((
-                        text(&current, "task_id")?.to_owned(),
-                        epoch(text(&current, "condition_version")?)?,
-                    )),
-                    Ok(_) => None,
-                    Err(error) if error.code == "not_available" => None,
-                    Err(error) => return Err(error),
-                };
-            } else if args["queries"].is_array() {
-                // 跨任务批量确认不随单一任务取消；恢复仍按原整体身份核对。
-                task = None;
+            None
+        } else if args["finalize_current_answer"] == true {
+            conversations::active_task_ref_in_tx(&mut tx, &conv).await?
+        } else if let Some(id) = target {
+            match analysis::read_task_in_tx(&mut tx, cid, id).await {
+                Ok(current) => Some((id.to_owned(), epoch(text(&current, "condition_version")?)?)),
+                Err(error) if error.code == "not_available" => None,
+                Err(error) => return Err(error),
             }
-        }
-        runtime::bind_tool_task_in_tx(&mut tx, &run, &operation, task.as_ref()).await?;
-        if let Some(handoff) = handoff {
-            runtime::bind_answer_handoff_in_tx(&mut tx, &run, &operation, &handoff).await?;
-        }
+        } else if let Some(query) = args["query_id"].as_str() {
+            match queries::read_in_tx(&mut tx, ctx, query).await {
+                Ok(current) if current["conversation_id"] == cid => Some((
+                    text(&current, "task_id")?.to_owned(),
+                    epoch(text(&current, "condition_version")?)?,
+                )),
+                Ok(_) => None,
+                Err(error) if error.code == "not_available" => None,
+                Err(error) => return Err(error),
+            }
+        } else if args["queries"].is_array() {
+            // 跨任务批量确认不随单一任务取消；恢复仍按原整体身份核对。
+            None
+        } else {
+            conversations::active_task_ref_in_tx(&mut tx, &conv).await?
+        };
+        let operation = runtime::register_tool_full_in_tx(
+            &mut tx,
+            &run,
+            &request.sdk_tool_call_id,
+            &fp,
+            &name,
+            task.as_ref(),
+            handoff.as_ref(),
+        )
+        .await?;
         (operation, run.tool_contract_version)
     };
-    runtime::save_checkpoint_in_tx(&mut tx, &run, &input["checkpoint"]).await?;
+    let checkpoint = input["checkpoint"].take();
+    runtime::save_checkpoint_owned_in_tx(&mut tx, &run, checkpoint).await?;
     tx.commit().await?;
     Ok(json!({"operation_id":operation,"tool_contract_version":tool_contract_version}))
 }

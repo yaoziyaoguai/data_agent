@@ -163,6 +163,9 @@ pub(super) async fn prepare(
         .transpose()?;
     let mut query_resolution: Option<Value> = None;
     let mut pre_resolved_read: Option<PreResolvedRead> = None;
+    let mut prepared_evidence = None;
+    let mut prepared_report = None;
+    let mut prepared_draft = None;
     let mut effective_cursor = None;
     let cid = cid.to_owned();
     let skill_ids = match name {
@@ -290,7 +293,7 @@ pub(super) async fn prepare(
                 .await?;
             }
             let receipt =
-                replay_receipt_in_tx(&mut tx, ctx, &conv, &run.id, name, &tool, &text_results)
+                replay_receipt_in_tx(&mut tx, ctx, &conv, &mut run, name, &tool, &text_results)
                     .await?;
             tx.commit().await?;
             // 旧只读回执可接回原结果，但结果正文仍须通过当前平台权限。
@@ -362,6 +365,37 @@ pub(super) async fn prepare(
                 tool_fingerprint: tool.fingerprint.clone(),
                 tool_operation_id: tool.operation_id.clone(),
             });
+        } else if name == "save_analysis_evidence" {
+            prepared_evidence = Some(
+                super::super::analysis_evidence::prepare_sources_in_tx(
+                    &mut tx,
+                    ctx,
+                    &cid,
+                    &run.message_id,
+                    args,
+                )
+                .await?,
+            );
+        } else if name == "save_analysis_report" {
+            prepared_report = Some(
+                super::super::analysis_reports::prepare_sources_in_tx(&mut tx, ctx, &cid, args)
+                    .await?,
+            );
+        } else if name == "prepare_skill_draft" {
+            let message =
+                conversations::read_message_in_tx(&mut tx, &conv, &run.message_id).await?;
+            prepared_draft = Some(
+                super::super::skill_drafts::prepare_sources_in_tx(
+                    &mut tx,
+                    ctx,
+                    &cid,
+                    &message,
+                    &recovery_chain,
+                    run.authority_snapshot.as_ref(),
+                    args,
+                )
+                .await?,
+            );
         }
         tx.commit().await?;
     }
@@ -374,7 +408,7 @@ pub(super) async fn prepare(
             text(input, "run_id")?,
             epoch(text(input, "lease_epoch")?)?,
         )?;
-        let run = runtime::lock_run_in_tx(&mut tx, text(input, "run_id")?, &cid).await?;
+        let mut run = runtime::lock_run_in_tx(&mut tx, text(input, "run_id")?, &cid).await?;
         if run.state != "running" {
             return Err(Error::new("lease_lost"));
         }
@@ -386,7 +420,7 @@ pub(super) async fn prepare(
         }
         if tool.receipt.is_some() && name == "request_query" {
             let receipt =
-                replay_receipt_in_tx(&mut tx, ctx, &conv, &run.id, name, &tool, &text_results)
+                replay_receipt_in_tx(&mut tx, ctx, &conv, &mut run, name, &tool, &text_results)
                     .await?;
             tx.commit().await?;
             return Ok(Preflight::Replayed(receipt));
@@ -481,27 +515,33 @@ pub(super) async fn prepare(
             )
             .await?,
         ),
-        "save_analysis_evidence" => Some(
-            super::super::analysis_evidence::validate_sources(
-                pool,
-                ctx,
-                &cid,
-                message_id,
-                args,
-                &mut text_results,
+        "save_analysis_evidence" => {
+            let prepared = prepared_evidence.ok_or(Error::new("unavailable"))?;
+            Some(
+                super::super::analysis_evidence::finish_validate_sources(
+                    pool,
+                    ctx,
+                    args,
+                    prepared,
+                    &mut text_results,
+                )
+                .await?
+                .0,
             )
-            .await?,
-        ),
-        "save_analysis_report" => Some(
-            super::super::analysis_reports::validate_sources(
-                pool,
-                ctx,
-                &cid,
-                args,
-                &mut text_results,
+        }
+        "save_analysis_report" => {
+            let prepared = prepared_report.ok_or(Error::new("unavailable"))?;
+            Some(
+                super::super::analysis_reports::finish_validate_sources(
+                    pool,
+                    ctx,
+                    args,
+                    prepared,
+                    &mut text_results,
+                )
+                .await?,
             )
-            .await?,
-        ),
+        }
         "read_analysis_report" => Some(
             super::super::analysis_reports::read_for_agent(
                 pool,
@@ -513,14 +553,11 @@ pub(super) async fn prepare(
             .await?,
         ),
         "prepare_skill_draft" => {
-            let run_id = text(input, "run_id")?;
+            let prepared = prepared_draft.ok_or(Error::new("unavailable"))?;
             Some(
-                super::super::skill_drafts::validate_sources(
-                    pool,
+                super::super::skill_drafts::finish_validate_sources(
                     ctx,
-                    &cid,
-                    (message_id, &recovery_chain, run_id),
-                    args,
+                    prepared,
                     &mut text_results,
                 )
                 .await?,

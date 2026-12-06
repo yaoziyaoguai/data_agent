@@ -1,13 +1,60 @@
 use crate::{
-    contracts::generated::{AppendOutput, FinishRun, StopReason},
+    contracts::generated::{
+        AnswerPartReference, AppendOutput, AssistantOutputBinding, ControlDeliveryRef, FinishRun,
+        RenderedAnswerBinding, StopReason,
+    },
     modules::{analysis, conversations, jobs, queries, runtime},
     persistence::AppTx,
     types::{AccessContext, Error, Result, epoch, fingerprint, id},
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::MySqlPool;
 use std::collections::BTreeSet;
 
+/// FinishRun 请求的轻量头结构：经 JSON Schema 全量校验后仅解出控制字段，
+/// 跳过 50KB–500KB `checkpoint` 的重复结构化反序列化与回写克隆。
+#[derive(Deserialize)]
+pub struct FinishRunHeader {
+    pub answer_parts: Option<Vec<AnswerPartReference>>,
+    pub answer_sdk_tool_call_id: Option<String>,
+    pub commit_id: String,
+    pub control_delivery_ref: Option<ControlDeliveryRef>,
+    pub final_start_chunk_seq: Option<String>,
+    pub final_text: Option<String>,
+    pub lease_epoch: String,
+    pub output_binding: Option<AssistantOutputBinding>,
+    pub rendered_answer_binding: Option<RenderedAnswerBinding>,
+    pub run_id: String,
+}
+
+impl From<FinishRun> for FinishRunHeader {
+    fn from(input: FinishRun) -> Self {
+        Self {
+            answer_parts: input.answer_parts,
+            answer_sdk_tool_call_id: input.answer_sdk_tool_call_id,
+            commit_id: input.commit_id,
+            control_delivery_ref: input.control_delivery_ref,
+            final_start_chunk_seq: input.final_start_chunk_seq,
+            final_text: input.final_text,
+            lease_epoch: input.lease_epoch,
+            output_binding: input.output_binding,
+            rendered_answer_binding: input.rendered_answer_binding,
+            run_id: input.run_id,
+        }
+    }
+}
+
+fn normalize_finish_raw_for_fingerprint(raw: &mut Value) {
+    // Checkpoint.authority_revision 是 schema 中唯一可空可选字段，typed FinishRun 序列化会省略 null。
+    if let Some(cp) = raw.get_mut("checkpoint").and_then(Value::as_object_mut)
+        && cp.get("authority_revision").is_some_and(Value::is_null)
+    {
+        cp.remove("authority_revision");
+    }
+}
+
+#[derive(Clone)]
 pub struct RunContext {
     pub context: AccessContext,
     pub conversation_id: String,
@@ -67,13 +114,9 @@ pub async fn renew_delivery(
     tx.commit().await
 }
 
-fn completed_receipt(
-    run: &runtime::LockedRun,
-    input: &FinishRun,
-    fp: &str,
-) -> Result<Option<Value>> {
+fn completed_receipt(run: &runtime::LockedRun, commit_id: &str, fp: &str) -> Result<Option<Value>> {
     if let Some(commit) = &run.commit_id {
-        if commit != &input.commit_id || run.commit_fingerprint.as_deref() != Some(fp) {
+        if commit != commit_id || run.commit_fingerprint.as_deref() != Some(fp) {
             return Err(Error::new("idempotency_conflict"));
         }
         return Ok(Some(json!({"state":"finished","output_id":run.output_id})));
@@ -175,13 +218,24 @@ pub async fn finish_run_with_cid(
     cid: &str,
     input: FinishRun,
 ) -> Result<Value> {
+    let raw = serde_json::to_value(&input).map_err(|_| crate::types::Error::new("unavailable"))?;
+    finish_run_raw_with_cid(pool, context, cid, FinishRunHeader::from(input), raw).await
+}
+
+pub async fn finish_run_raw_with_cid(
+    pool: &MySqlPool,
+    context: &AccessContext,
+    cid: &str,
+    input: FinishRunHeader,
+    mut raw: Value,
+) -> Result<Value> {
+    normalize_finish_raw_for_fingerprint(&mut raw);
+    let fp = fingerprint(&raw);
+    let mut checkpoint = Some(raw["checkpoint"].take());
     let mut tx = AppTx::begin(pool).await?;
     let mut conversation = conversations::lock_conversation_in_tx(&mut tx, context, cid).await?;
     let mut run = runtime::lock_run_in_tx(&mut tx, &input.run_id, cid).await?;
-    let fp = fingerprint(
-        &serde_json::to_value(&input).map_err(|_| crate::types::Error::new("unavailable"))?,
-    );
-    if let Some(receipt) = completed_receipt(&run, &input, &fp)? {
+    if let Some(receipt) = completed_receipt(&run, &input.commit_id, &fp)? {
         tx.commit().await?;
         return Ok(receipt);
     }
@@ -247,11 +301,12 @@ pub async fn finish_run_with_cid(
             }
         }
         // 候选先进入宿主确认的恢复leaf；正式正文/来源/完成状态仍在最终事务原子提交。
-        runtime::save_checkpoint_in_tx(
+        runtime::save_checkpoint_owned_in_tx(
             &mut tx,
             &run,
-            &serde_json::to_value(&input.checkpoint)
-                .map_err(|_| crate::types::Error::new("unavailable"))?,
+            checkpoint
+                .take()
+                .ok_or(crate::types::Error::new("unavailable"))?,
         )
         .await?;
         tx.commit().await?;
@@ -263,7 +318,7 @@ pub async fn finish_run_with_cid(
         tx = AppTx::begin(pool).await?;
         conversation = conversations::lock_conversation_in_tx(&mut tx, context, cid).await?;
         run = runtime::lock_run_in_tx(&mut tx, &input.run_id, cid).await?;
-        if let Some(receipt) = completed_receipt(&run, &input, &fp)? {
+        if let Some(receipt) = completed_receipt(&run, &input.commit_id, &fp)? {
             tx.commit().await?;
             return Ok(receipt);
         }
@@ -283,12 +338,12 @@ pub async fn finish_run_with_cid(
     let data_toolset = std::env::var("DATA_AGENT_TOOLSET").as_deref() == Ok("data");
     let read_skills = if input.final_text.is_some() && input.control_delivery_ref.is_none() {
         Some(
-            super::personal_assets::read_skill_authority_in_tx(
+            super::personal_assets::read_skill_authority_with_snapshot_in_tx(
                 &mut tx,
                 context,
                 cid,
                 &run.recovery_chain_id,
-                Some(&run.id),
+                run.authority_snapshot.as_ref(),
             )
             .await?,
         )
@@ -297,33 +352,58 @@ pub async fn finish_run_with_cid(
         None
     };
     let checked_answer = if bound_answer || delivered_results.is_some() || read_skills.is_some() {
-        tx.commit().await?;
-        let mut checked = if bound_answer {
-            super::task_answers::check_results_with_cid(pool, context, cid, &input.run_id).await?
+        // 在当前已锁事务内收集并核对本地结果权限；无平台查询结果依赖时免拆事务重锁。
+        let mut keys = if bound_answer {
+            super::task_answers::collect_run_result_keys_in_tx(&mut tx, &input.run_id, cid).await?
         } else {
-            super::context_authority::CheckedTextResults::default()
+            BTreeSet::new()
         };
         for snapshot in delivered_results.iter().chain(&read_skills) {
-            checked
-                .include(pool, context, std::slice::from_ref(snapshot), false)
-                .await?;
-            if !checked.allows(snapshot, false) {
-                return Err(Error::new("stale_context"));
+            keys.extend(super::context_authority::result_keys(snapshot, false)?);
+        }
+        let checked = if keys.is_empty() {
+            let checked = super::context_authority::CheckedTextResults::default();
+            for snapshot in delivered_results.iter().chain(&read_skills) {
+                if !checked.allows(snapshot, false) {
+                    return Err(Error::new("stale_context"));
+                }
             }
-        }
-        tx = AppTx::begin(pool).await?;
-        conversation = conversations::lock_conversation_in_tx(&mut tx, context, cid).await?;
-        run = runtime::lock_run_in_tx(&mut tx, &input.run_id, cid).await?;
-        if let Some(receipt) = completed_receipt(&run, &input, &fp)? {
-            tx.commit().await?;
-            return Ok(receipt);
-        }
-        if let Some(authority) = &read_skills {
-            super::personal_assets::assert_read_skill_authority_in_tx(
-                &mut tx, context, authority, &checked,
+            if let Some(authority) = &read_skills {
+                super::personal_assets::assert_read_skill_authority_in_tx(
+                    &mut tx, context, authority, &checked,
+                )
+                .await?;
+            }
+            checked
+        } else {
+            let key_list: Vec<_> = keys.into_iter().collect();
+            let local = super::query_workflow::check_local_result_authorities_in_tx(
+                &mut tx, context, &key_list,
             )
             .await?;
-        }
+            tx.commit().await?;
+            let mut checked = super::context_authority::CheckedTextResults::default();
+            checked.finish_with_local(context, local, false).await?;
+            for snapshot in delivered_results.iter().chain(&read_skills) {
+                if !checked.allows(snapshot, false) {
+                    return Err(Error::new("stale_context"));
+                }
+            }
+            tx = AppTx::begin(pool).await?;
+            conversation = conversations::lock_conversation_in_tx(&mut tx, context, cid).await?;
+            run = runtime::lock_run_in_tx(&mut tx, &input.run_id, cid).await?;
+            if let Some(receipt) = completed_receipt(&run, &input.commit_id, &fp)? {
+                tx.commit().await?;
+                return Ok(receipt);
+            }
+            if let Some(authority) = &read_skills {
+                super::personal_assets::assert_read_skill_authority_in_tx(
+                    &mut tx, context, authority, &checked,
+                )
+                .await?;
+            }
+            checked
+        };
         Some(checked)
     } else {
         None
@@ -445,8 +525,9 @@ pub async fn finish_run_with_cid(
             runtime::OutputReadUnit {
                 text: final_text.to_owned(),
                 authorities: vec![if data_toolset {
-                    super::context_authority::generated_text_authority_in_tx(&mut tx, &run.id)
-                        .await?
+                    super::context_authority::generated_text_authority_from_snapshot(
+                        run.authority_snapshot.as_ref(),
+                    )?
                 } else {
                     super::context_authority::empty()
                 }],
@@ -473,11 +554,12 @@ pub async fn finish_run_with_cid(
         runtime::FinalOutput::compose(vec![unit])
     };
     if !checkpoint_prepared {
-        runtime::save_checkpoint_in_tx(
+        runtime::save_checkpoint_owned_in_tx(
             &mut tx,
             &run,
-            &serde_json::to_value(&input.checkpoint)
-                .map_err(|_| crate::types::Error::new("unavailable"))?,
+            checkpoint
+                .take()
+                .ok_or(crate::types::Error::new("unavailable"))?,
         )
         .await?;
     }
@@ -494,14 +576,11 @@ pub async fn finish_run_with_cid(
         // 无parts提交不能把范围不同的多个任务一起结清；范围确实一致才允许自然综合。
         // 宿主结果通知沿原query/condition推进，不要求它为历史任务补交parts。
         // 旧answer_sdk单份与rendered单份同属无parts提交，沿用同一范围门，不只豁免旧回执。
-        if input.answer_parts.is_none()
-            && input.control_delivery_ref.is_none()
-            && conversations::result_query_for_message_in_tx(&mut tx, cid, &run.message_id)
-                .await?
-                .is_none()
-        {
-            super::task_answers::assert_natural_scope_in_tx(&mut tx, &conversation, &run).await?;
-        }
+        let notification_query_id = if input.answer_parts.is_none() {
+            conversations::result_query_for_message_in_tx(&mut tx, cid, &run.message_id).await?
+        } else {
+            None
+        };
         let mut refs = if let Some(parts) = &input.answer_parts {
             parts
                 .iter()
@@ -509,13 +588,20 @@ pub async fn finish_run_with_cid(
                     serde_json::to_value(&part.task_ref).map_err(|_| Error::new("unavailable"))
                 })
                 .collect::<Result<_>>()?
-        } else if let Some(query_id) =
-            conversations::result_query_for_message_in_tx(&mut tx, cid, &run.message_id).await?
-        {
+        } else if let Some(query_id) = notification_query_id {
             // 宿主结果唤醒的交付只推进原查询版本；route到当前任务不能把旧结果升级为新答案。
             vec![queries::read_in_tx(&mut tx, context, &query_id).await?]
         } else {
-            runtime::delivery_task_refs_in_tx(&mut tx, &run).await?
+            let loaded = runtime::delivery_task_refs_in_tx(&mut tx, &run).await?;
+            if input.control_delivery_ref.is_none() {
+                super::task_answers::assert_natural_scope_with_refs_in_tx(
+                    &mut tx,
+                    &conversation,
+                    &loaded,
+                )
+                .await?;
+            }
+            loaded
         };
         if let Some(checked) = &checked_answer
             && let Some(reference) = super::task_answers::covered_notification_in_tx(
@@ -553,37 +639,39 @@ pub async fn finish_run_with_cid(
             } else {
                 Default::default()
             };
+        let mut seen_task_refs = std::collections::HashSet::with_capacity(refs.len());
         for reference in refs {
             let task_id = reference["task_id"]
                 .as_str()
                 .ok_or(Error::new("invalid_input"))?;
-            let version = epoch(
-                reference["condition_version"]
-                    .as_str()
-                    .ok_or(Error::new("invalid_input"))?,
-            )?;
+            let version_str = reference["condition_version"]
+                .as_str()
+                .ok_or(Error::new("invalid_input"))?;
+            if !seen_task_refs.insert((task_id.to_owned(), version_str.to_owned())) {
+                continue;
+            }
+            let version = epoch(version_str)?;
             let task = analysis::read_task_in_tx(&mut tx, cid, task_id).await?;
             // 回答只属于提交时的原条件版本；开放澄清和其他查询仍保留可操作阶段。
             if task["condition_version"] == reference["condition_version"]
                 && task["phase"] != "waiting_clarification"
             {
-                match queries::task_waiting_phase_in_tx(&mut tx, task_id, version).await? {
-                    Some(phase) => {
-                        analysis::set_phase_in_tx(&mut tx, task_id, version, phase).await?;
-                    }
+                let next_phase = match queries::task_waiting_phase_in_tx(&mut tx, task_id, version)
+                    .await?
+                {
+                    Some(phase) => Some(phase),
                     None if input.control_delivery_ref.is_none()
-                        || frozen_refs.contains(&(
-                            task_id.to_owned(),
-                            reference["condition_version"]
-                                .as_str()
-                                .unwrap_or("")
-                                .to_owned(),
-                        )) =>
+                        || frozen_refs.contains(&(task_id.to_owned(), version_str.to_owned())) =>
                     {
-                        analysis::set_phase_in_tx(&mut tx, task_id, version, "answered").await?;
+                        Some("answered")
                     }
                     // 控制确认覆盖且无等待相位：分析义务未被解释，保持原相位等待结果通知。
-                    None => {}
+                    None => None,
+                };
+                if let Some(phase) = next_phase
+                    && task["phase"] != phase
+                {
+                    analysis::set_phase_in_tx(&mut tx, task_id, version, phase).await?;
                 }
             }
         }
@@ -602,4 +690,56 @@ pub async fn finish_run_with_cid(
     jobs::settle_in_tx(&mut tx, &run.job_id, run.job_lease_epoch).await?;
     tx.commit().await?;
     Ok(json!({"state":"finished","output_id":run.output_id}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finish_run_raw_fingerprint_matches_typed_finish_run() {
+        let raw_samples = [
+            json!({
+                "run_id": "run-1",
+                "lease_epoch": "1",
+                "commit_id": "commit-1",
+                "final_text": "合成结论",
+                "checkpoint": {
+                    "sdk_version": "1.4.0",
+                    "leaf_id": "leaf-1",
+                    "entries": [{"type": "message", "id": "m1"}],
+                    "authority_revision": null
+                }
+            }),
+            json!({
+                "run_id": "run-2",
+                "lease_epoch": "2",
+                "commit_id": "commit-2",
+                "final_text": "带绑定正文",
+                "output_binding": {
+                    "attempt_id": "att-1",
+                    "entry_id": "entry-1",
+                    "stop_reason": "stop",
+                    "tool_call_ids": [],
+                    "first_chunk_seq": "1",
+                    "last_chunk_seq": "2",
+                    "text_sha256": "a".repeat(64)
+                },
+                "checkpoint": {
+                    "sdk_version": "1.4.0",
+                    "leaf_id": null,
+                    "entries": [],
+                    "branch_tool_call_ids": ["tc-1"]
+                }
+            }),
+        ];
+        for mut raw in raw_samples {
+            let typed: FinishRun =
+                crate::contracts::decode_ref("FinishRun", &raw).expect("valid FinishRun");
+            let typed_fp = fingerprint(&serde_json::to_value(&typed).unwrap());
+            normalize_finish_raw_for_fingerprint(&mut raw);
+            let raw_fp = fingerprint(&raw);
+            assert_eq!(raw_fp, typed_fp);
+        }
+    }
 }

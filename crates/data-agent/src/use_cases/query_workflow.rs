@@ -1,11 +1,12 @@
 mod saved_results;
 pub use saved_results::{
     agent_results, collect_saved_results, collect_saved_results_for_display, result_authority,
-    results,
+    results, results_value,
 };
 pub(super) use saved_results::{
     agent_results_for_tool, check_local_result_authorities, check_local_result_authorities_in_tx,
-    fetch_saved_results_for_query, result_state_authority,
+    check_local_result_authorities_with_known_cid_in_tx, fetch_saved_results_for_query,
+    result_state_authority,
 };
 mod text_authority;
 pub use text_authority::check_text_results;
@@ -15,7 +16,7 @@ pub(super) use execution::authorize_pending_execution;
 pub use execution::process_due;
 
 use crate::{
-    contracts::generated::{ConfirmQuery, QueryList, QueryView},
+    contracts::generated::{ConfirmQuery, QueryList},
     modules::{access, analysis, conversations, jobs, knowledge, queries, runtime},
     persistence::AppTx,
     types::{AccessContext, Error, Result, epoch, id},
@@ -190,39 +191,60 @@ pub async fn protect_text_in_tx(
     }
 }
 
-pub async fn list(pool: &MySqlPool, ctx: &AccessContext, cid: &str) -> Result<QueryList> {
+// 清理 QueryView JSON 中为 null 的 skip_serializing_if 可选字段，使契约直出与 typed QueryView 线格式逐字节一致。
+fn strip_null_optional_query_view(query: &mut Value) {
+    let Some(obj) = query.as_object_mut() else {
+        return;
+    };
+    for key in [
+        "error_details",
+        "replaces_query_id",
+        "semantic_resolution",
+        "time_basis",
+        "timeline_event_seq",
+    ] {
+        if obj.get(key).is_some_and(Value::is_null) {
+            obj.remove(key);
+        }
+    }
+    if let Some(res) = obj
+        .get_mut("semantic_resolution")
+        .and_then(Value::as_object_mut)
+        && res.get("adoption_message_id").is_some_and(Value::is_null)
+    {
+        res.remove("adoption_message_id");
+    }
+}
+
+pub async fn list_value(pool: &MySqlPool, ctx: &AccessContext, cid: &str) -> Result<Value> {
     let checked = check_text_results(pool, ctx, cid, None).await?;
     let mut tx = AppTx::begin(pool).await?;
     conversations::assert_readable_in_tx(&mut tx, ctx, cid).await?;
-    let queries = queries::list_in_tx(&mut tx, cid).await?;
+    let mut queries = queries::list_in_tx(&mut tx, cid).await?;
     let anchors = if queries.is_empty() {
         HashMap::new()
     } else {
         conversations::first_query_changed_seq_in_tx(&mut tx, cid).await?
     };
     let mut strict_refs_cache = HashMap::new();
-    let mut views = Vec::with_capacity(queries.len());
-    for mut query in queries {
-        protect_text_with_cache_in_tx(
-            &mut tx,
-            ctx,
-            cid,
-            &mut query,
-            &checked,
-            &mut strict_refs_cache,
-        )
-        .await?;
-        let mut view: QueryView =
-            serde_json::from_value(query).map_err(|_| Error::new("invalid_input"))?;
-        view.timeline_event_seq = anchors.get(&view.id).cloned();
-        views.push(view);
+    for query in &mut queries {
+        protect_text_with_cache_in_tx(&mut tx, ctx, cid, query, &checked, &mut strict_refs_cache)
+            .await?;
+        if let Some(qid) = query["id"].as_str()
+            && let Some(seq) = anchors.get(qid)
+        {
+            query["timeline_event_seq"] = json!(seq);
+        }
+        strip_null_optional_query_view(query);
     }
     let blocked = conversations::confirmation_blocked_in_tx(&mut tx, cid).await?;
     tx.commit().await?;
-    Ok(QueryList {
-        queries: views,
-        confirmation_blocked: blocked,
-    })
+    Ok(json!({"queries": queries, "confirmation_blocked": blocked}))
+}
+
+pub async fn list(pool: &MySqlPool, ctx: &AccessContext, cid: &str) -> Result<QueryList> {
+    let value = list_value(pool, ctx, cid).await?;
+    serde_json::from_value(value).map_err(|_| Error::new("invalid_input"))
 }
 /// 跨会话查询历史：按创建时间倒序，正文授权沿用会话内同一保护逻辑。
 /// 不可见会话（已删除/越权）的查询被过滤；每轮多取一页原料以判断是否还有更早记录。
@@ -365,9 +387,7 @@ pub async fn execute_from_message_in_tx(
     if message.disposition != "pending"
         || !message.user_supplied
         || input["instruction_quote"].as_str().map(str::trim) != Some(message.body.trim())
-        || conversations::result_query_for_message_in_tx(tx, &conv.id, &message.id)
-            .await?
-            .is_some()
+        || message.result_query_id.is_some()
     {
         return Err(Error::new("invalid_evidence"));
     }

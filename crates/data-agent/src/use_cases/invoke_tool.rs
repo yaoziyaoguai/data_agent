@@ -45,10 +45,10 @@ pub async fn register_tool_with_cid(
     } else {
         runtime::register_tool_call_in_tx(&mut tx, &run, &input.sdk_tool_call_id, &fp).await?
     };
-    runtime::save_checkpoint_in_tx(
+    runtime::save_checkpoint_owned_in_tx(
         &mut tx,
         &run,
-        &serde_json::to_value(&input.checkpoint)
+        serde_json::to_value(&input.checkpoint)
             .map_err(|_| crate::types::Error::new("unavailable"))?,
     )
     .await?;

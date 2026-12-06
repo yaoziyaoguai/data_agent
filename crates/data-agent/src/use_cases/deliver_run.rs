@@ -524,7 +524,7 @@ pub async fn refresh_context_with_cid(
     let mut tx = AppTx::begin(pool).await?;
     let conv = conversations::lock_conversation_in_tx(&mut tx, ctx, cid).await?;
     conversations::assert_turn_in_tx(&tx, &conv, &input.run_id, epoch(&input.lease_epoch)?)?;
-    let run = runtime::lock_run_in_tx(&mut tx, &input.run_id, cid).await?;
+    let mut run = runtime::lock_run_in_tx(&mut tx, &input.run_id, cid).await?;
     if run.state != "running" {
         return Err(Error::new("lease_lost"));
     }
@@ -598,8 +598,9 @@ pub async fn refresh_context_with_cid(
         &wa.selected_provenance,
     )
     .await?;
+    run.authority_snapshot = Some(snapshot);
     let cp = serde_json::to_value(&input.checkpoint).map_err(|_| Error::new("unavailable"))?;
-    runtime::save_checkpoint_in_tx(&mut tx, &run, &cp).await?;
+    runtime::save_checkpoint_owned_in_tx(&mut tx, &run, cp).await?;
     crate::contracts::validate("WorkspaceContext", &visible)?;
     tx.commit().await?;
     Ok(visible)

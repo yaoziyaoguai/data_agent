@@ -188,6 +188,25 @@ pub async fn invoke_validated_with_run(
     request: &contracts::generated::DataToolInvocation,
     input: Value,
 ) -> Result<Value> {
+    invoke_raw_with_run(
+        pool,
+        ctx,
+        cid,
+        message_id,
+        &DataToolHeader::from_invocation(request),
+        input,
+    )
+    .await
+}
+
+pub async fn invoke_raw_with_run(
+    pool: &MySqlPool,
+    ctx: &AccessContext,
+    cid: &str,
+    message_id: &str,
+    request: &DataToolHeader,
+    input: Value,
+) -> Result<Value> {
     // 目录读取需要可核对的表集合，控制和幂等回执则可在平台暂不可用时处理。
     if ctx
         .table_access
@@ -202,7 +221,7 @@ pub async fn invoke_validated_with_run(
     {
         return Err(Error::new("source_unavailable"));
     }
-    let result = super::execute(pool, ctx, cid, message_id, input.clone()).await;
+    let result = super::execute(pool, ctx, cid, message_id, &input).await;
     let result = result.map(|receipt| public_search_receipt(&input, receipt));
     if let Err(error) = &result
         && matches!(
@@ -247,7 +266,7 @@ pub async fn invoke_validated_with_run(
             &request.run_id,
             epoch(&request.lease_epoch)?,
         )?;
-        let run = runtime::lock_run_in_tx(&mut tx, &request.run_id, cid).await?;
+        let mut run = runtime::lock_run_in_tx(&mut tx, &request.run_id, cid).await?;
         if let Some(tool) =
             runtime::lock_tool_call_in_tx(&mut tx, &run, &request.sdk_tool_call_id).await?
             && tool.fingerprint
@@ -262,7 +281,7 @@ pub async fn invoke_validated_with_run(
                     &mut tx,
                     ctx,
                     &conv,
-                    &run.id,
+                    &mut run,
                     text(&input, "tool_name")?,
                     &tool,
                     &text_results,

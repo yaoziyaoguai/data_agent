@@ -8,8 +8,17 @@ pub async fn results(
     qid: &str,
     cursor: Option<&str>,
 ) -> Result<crate::contracts::generated::QueryResults> {
-    serde_json::from_value(results_with(pool, ctx, qid, cursor, false).await?)
+    serde_json::from_value(results_value(pool, ctx, qid, cursor).await?)
         .map_err(|_| Error::new("result_unavailable"))
+}
+
+pub async fn results_value(
+    pool: &MySqlPool,
+    ctx: &AccessContext,
+    qid: &str,
+    cursor: Option<&str>,
+) -> Result<Value> {
+    results_with(pool, ctx, qid, cursor, false).await
 }
 
 // 批量校验多条查询结果的本地归属、会话可见性与知识引用，避免逐条开事务和重复查库。
@@ -17,6 +26,16 @@ pub(in crate::use_cases) async fn check_local_result_authorities_in_tx(
     tx: &mut AppTx<'_>,
     ctx: &AccessContext,
     keys: &[super::super::context_authority::ResultKey],
+) -> Result<HashMap<super::super::context_authority::ResultKey, bool>> {
+    check_local_result_authorities_with_known_cid_in_tx(tx, ctx, keys, None).await
+}
+
+// 当调用方已在同事务核实某会话可读且全部结果均属该会话时，跳过重复 visible_ids_in_tx 查库。
+pub(in crate::use_cases) async fn check_local_result_authorities_with_known_cid_in_tx(
+    tx: &mut AppTx<'_>,
+    ctx: &AccessContext,
+    keys: &[super::super::context_authority::ResultKey],
+    known_visible_cid: Option<&str>,
 ) -> Result<HashMap<super::super::context_authority::ResultKey, bool>> {
     let mut verdicts = HashMap::with_capacity(keys.len());
     if keys.is_empty() {
@@ -29,14 +48,23 @@ pub(in crate::use_cases) async fn check_local_result_authorities_in_tx(
         .into_iter()
         .collect();
     let loaded = queries::read_map_in_tx(tx, ctx, &qids).await?;
-    let cids: Vec<String> = loaded
+    let extra_cids: Vec<String> = loaded
         .values()
         .filter(|q| q["execution_state"] == "succeeded")
-        .filter_map(|q| q["conversation_id"].as_str().map(str::to_owned))
+        .filter_map(|q| q["conversation_id"].as_str())
+        .filter(|cid| known_visible_cid != Some(*cid))
+        .map(str::to_owned)
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let visible = conversations::visible_ids_in_tx(tx, ctx, &cids).await?;
+    let mut visible = if extra_cids.is_empty() {
+        std::collections::HashSet::new()
+    } else {
+        conversations::visible_ids_in_tx(tx, ctx, &extra_cids).await?
+    };
+    if let Some(cid) = known_visible_cid {
+        visible.insert(cid.to_owned());
+    }
     let mut ref_cache: HashMap<(String, bool), bool> = HashMap::new();
     for key in keys {
         let (qid, result_ref, historical) = key;
@@ -184,7 +212,19 @@ async fn prepare_results_read_with_checked(
 ) -> Result<PreparedResultsRead> {
     let mut tx = AppTx::begin(pool).await?;
     conversations::assert_readable_in_tx(&mut tx, ctx, cid).await?;
-    let mut v = queries::read_in_tx(&mut tx, ctx, qid).await?;
+    let v = queries::read_in_tx(&mut tx, ctx, qid).await?;
+    finish_prepare_results_read_in_tx(tx, ctx, cid, qid, v, history_refs, checked).await
+}
+
+async fn finish_prepare_results_read_in_tx(
+    mut tx: AppTx<'_>,
+    ctx: &AccessContext,
+    cid: &str,
+    qid: &str,
+    mut v: Value,
+    history_refs: bool,
+    checked: &super::super::context_authority::CheckedTextResults,
+) -> Result<PreparedResultsRead> {
     let strict_fast_ok = if !history_refs
         && v["execution_state"] == "succeeded"
         && checked.allows_query(qid)
@@ -257,6 +297,59 @@ async fn results_with(
     cursor: Option<&str>,
     history_refs: bool,
 ) -> Result<Value> {
+    if !history_refs {
+        let mut tx = AppTx::begin(pool).await?;
+        let query = queries::read_in_tx(&mut tx, ctx, qid).await?;
+        let cid = query["conversation_id"]
+            .as_str()
+            .ok_or(Error::new("not_available"))?
+            .to_owned();
+        conversations::assert_readable_in_tx(&mut tx, ctx, &cid).await?;
+        tx.commit().await?;
+        if query["execution_state"] == "succeeded"
+            && let Some(result_ref) = query["result_ref"].as_str()
+        {
+            // 并发重叠平台权限核验与结果页拉取，先裁决权限并在新事务复核会话/知识引用后再消费页正文。
+            let page_req = json!({"query_id":qid,"owner_id":ctx.user_id,"cursor":cursor});
+            let (auth_res, page_res) = tokio::join!(
+                queries::platform::result_authority(qid, &ctx.user_id, result_ref),
+                queries::platform::saved_result_page(&page_req)
+            );
+            if auth_res.is_ok() {
+                let mut tx = AppTx::begin(pool).await?;
+                conversations::assert_readable_in_tx(&mut tx, ctx, &cid).await?;
+                let v = queries::read_in_tx(&mut tx, ctx, qid).await?;
+                if v["execution_state"] == "succeeded"
+                    && v["result_ref"].as_str() == Some(result_ref)
+                    && super::super::knowledge::check_refs_in_tx(&mut tx, ctx, &v["knowledge_refs"])
+                        .await
+                        .is_ok()
+                {
+                    let snapshot = if v["knowledge_refs"]
+                        .as_array()
+                        .is_some_and(|refs| !refs.is_empty())
+                    {
+                        Some(
+                            knowledge::semantic_snapshot_in_tx(&mut tx, ctx, &v["knowledge_refs"])
+                                .await?,
+                        )
+                    } else {
+                        None
+                    };
+                    tx.commit().await?;
+                    let mut result = page_res?;
+                    contracts::validate("QueryResults", &result)?;
+                    if result["query_id"] != qid || result["result_ref"] != v["result_ref"] {
+                        return Err(Error::new("result_unavailable"));
+                    }
+                    result["statistics"] = queries::page_statistics(&result)?;
+                    annotate_page_columns(&v, &mut result, snapshot.as_ref());
+                    return Ok(result);
+                }
+                tx.commit().await?;
+            }
+        }
+    }
     let prepared = prepare_results_read(pool, ctx, qid, history_refs).await?;
     fetch_single_result_page(
         ctx,
@@ -305,8 +398,8 @@ pub async fn agent_results(
     queries::agent_result_page(&result, input)
 }
 
-// get_query 工具热路径：复用 preflight 已查证的 text_results 与 message_id，
-// 避免重复 query_workflow::read、重复 /result-authority 与额外确认消息锁事务。
+// get_query 工具热路径：复用 preflight 已查证的 text_results 与同事务内 read_with_confirmation，
+// 同会话查询直接在同一事务内完成知识核验与语义快照加载，省去一次事务开关与重复读表。
 pub(in crate::use_cases) async fn agent_results_for_tool(
     pool: &MySqlPool,
     ctx: &AccessContext,
@@ -317,25 +410,18 @@ pub(in crate::use_cases) async fn agent_results_for_tool(
     checked: &mut super::super::context_authority::CheckedTextResults,
 ) -> Result<Option<Value>> {
     let mut tx = AppTx::begin(pool).await?;
-    let query = queries::read_in_tx(&mut tx, ctx, qid).await?;
+    let (query, confirmation_message_id) =
+        queries::read_with_confirmation_in_tx(&mut tx, ctx, qid).await?;
     let query_cid = query["conversation_id"]
         .as_str()
         .ok_or(Error::new("not_available"))?
         .to_owned();
     conversations::assert_readable_in_tx(&mut tx, ctx, &query_cid).await?;
-    if query["execution_state"] != "succeeded" {
+    if query["execution_state"] != "succeeded"
+        || confirmation_message_id.as_deref() == Some(message_id)
+    {
         tx.commit().await?;
         return Ok(None);
-    }
-    if queries::is_confirmation_message_in_tx(&mut tx, ctx, qid, message_id).await? {
-        tx.commit().await?;
-        return Ok(None);
-    }
-    tx.commit().await?;
-    // 若查询属于另一会话，preflight 只查了当前会话，此处补核该查询的实时权限。
-    if query_cid != cid {
-        let (_, extra) = check_single_query_authority(pool, ctx, qid).await?;
-        checked.extend(extra);
     }
     let cell_cursor = input["row_index"].as_u64().map(|row| row.to_string());
     let cursor = if input["view"] == "cell" {
@@ -343,9 +429,17 @@ pub(in crate::use_cases) async fn agent_results_for_tool(
     } else {
         input["cursor"].as_str()
     };
+    // 同会话查询直接复用当前事务；跨会话查询提交后补核目标查询权限再读快照。
+    let prepared_res = if query_cid == cid {
+        finish_prepare_results_read_in_tx(tx, ctx, &query_cid, qid, query, false, checked).await
+    } else {
+        tx.commit().await?;
+        let (_, extra) = check_single_query_authority(pool, ctx, qid).await?;
+        checked.extend(extra);
+        prepare_results_read_with_checked(pool, ctx, &query_cid, qid, false, checked).await
+    };
     let fetched = async {
-        let prepared =
-            prepare_results_read_with_checked(pool, ctx, &query_cid, qid, false, checked).await?;
+        let prepared = prepared_res?;
         let page = fetch_single_result_page(
             ctx,
             qid,

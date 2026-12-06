@@ -17,10 +17,21 @@ pub async fn reserve(
     context: &AccessContext,
     input: ReserveModelCall,
 ) -> Result<Value> {
+    let cid = runtime::locate_run(pool, &input.run_id).await?;
+    reserve_with_cid(pool, context, &cid, input).await
+}
+
+pub async fn reserve_with_cid(
+    pool: &MySqlPool,
+    context: &AccessContext,
+    cid: &str,
+    input: ReserveModelCall,
+) -> Result<Value> {
     let (mut tx, run) =
-        lock_for_model(pool, context, &input.run_id, &input.lease_epoch, false).await?;
-    assert_profile(&mut tx, context, &run).await?;
-    let receipt = runtime::reserve_model_call_in_tx(&mut tx, &run, &input).await?;
+        lock_for_model_with_cid(pool, context, cid, &input.run_id, &input.lease_epoch, false)
+            .await?;
+    let receipt =
+        runtime::reserve_model_call_checked_in_tx(&mut tx, &run, &context.space_id, &input).await?;
     tx.commit().await?;
     Ok(receipt)
 }
@@ -30,10 +41,21 @@ pub async fn send(
     context: &AccessContext,
     input: SendModelCall,
 ) -> Result<Value> {
+    let cid = runtime::locate_run(pool, &input.run_id).await?;
+    send_with_cid(pool, context, &cid, input).await
+}
+
+pub async fn send_with_cid(
+    pool: &MySqlPool,
+    context: &AccessContext,
+    cid: &str,
+    input: SendModelCall,
+) -> Result<Value> {
     let (mut tx, run) =
-        lock_for_model(pool, context, &input.run_id, &input.lease_epoch, true).await?;
-    assert_profile(&mut tx, context, &run).await?;
-    let receipt = runtime::send_model_call_in_tx(&mut tx, &run, &input).await?;
+        lock_for_model_with_cid(pool, context, cid, &input.run_id, &input.lease_epoch, true)
+            .await?;
+    let receipt =
+        runtime::send_model_call_checked_in_tx(&mut tx, &run, &context.space_id, &input).await?;
     tx.commit().await?;
     Ok(receipt)
 }
@@ -46,7 +68,20 @@ pub async fn mock_attempt(
     attempt: &str,
     settle: bool,
 ) -> Result<Value> {
-    let (mut tx, run) = lock_for_model(pool, context, run_id, lease, !settle).await?;
+    let cid = runtime::locate_run(pool, run_id).await?;
+    mock_attempt_with_cid(pool, context, &cid, run_id, lease, attempt, settle).await
+}
+
+pub async fn mock_attempt_with_cid(
+    pool: &MySqlPool,
+    context: &AccessContext,
+    cid: &str,
+    run_id: &str,
+    lease: &str,
+    attempt: &str,
+    settle: bool,
+) -> Result<Value> {
+    let (mut tx, run) = lock_for_model_with_cid(pool, context, cid, run_id, lease, !settle).await?;
     if settle {
         runtime::settle_model_call_in_tx(&mut tx, &run, attempt).await?;
     } else {
@@ -57,24 +92,24 @@ pub async fn mock_attempt(
     Ok(json!({"state":if settle {"settled"}else{"issued"}}))
 }
 
-async fn lock_for_model<'a>(
+async fn lock_for_model_with_cid<'a>(
     pool: &'a MySqlPool,
     context: &AccessContext,
+    cid: &str,
     id: &str,
     lease: &str,
     sending: bool,
 ) -> Result<(AppTx<'a>, runtime::LockedRun)> {
-    let cid = runtime::locate_run(pool, id).await?;
     let mut tx = AppTx::begin(pool).await?;
     let lease = epoch(lease)?;
-    let mut run = lock_running(&mut tx, context, &cid, id, lease).await?;
+    let mut run = lock_running(&mut tx, context, cid, id, lease).await?;
     if sending {
-        let authority = super::personal_assets::read_skill_authority_in_tx(
+        let authority = super::personal_assets::read_skill_authority_with_snapshot_in_tx(
             &mut tx,
             context,
-            &cid,
+            cid,
             &run.recovery_chain_id,
-            Some(id),
+            run.authority_snapshot.as_ref(),
         )
         .await?;
         if super::context_authority::has_sources(&authority) {
@@ -86,7 +121,7 @@ async fn lock_for_model<'a>(
                 .include(pool, &catalog, std::slice::from_ref(&authority), false)
                 .await?;
             tx = AppTx::begin(pool).await?;
-            run = lock_running(&mut tx, &catalog, &cid, id, lease).await?;
+            run = lock_running(&mut tx, &catalog, cid, id, lease).await?;
             super::personal_assets::assert_read_skill_authority_in_tx(
                 &mut tx, &catalog, &authority, &checked,
             )
@@ -112,27 +147,25 @@ async fn lock_running(
     Ok(run)
 }
 
-async fn assert_profile(
-    tx: &mut AppTx<'_>,
-    context: &AccessContext,
-    run: &runtime::LockedRun,
-) -> Result<()> {
-    let profile = runtime::read_budget_profile_in_tx(tx, &run.budget_scope_id)
-        .await?
-        .ok_or(Error::new("model_unavailable"))?;
-    runtime::model_configuration::assert_active_in_tx(tx, &context.space_id, &profile).await
-}
-
 pub async fn finalize(
     pool: &MySqlPool,
     context: &AccessContext,
     input: FinalizeModelCall,
 ) -> Result<Value> {
     let cid = runtime::locate_run(pool, &input.run_id).await?;
+    finalize_with_cid(pool, context, &cid, input).await
+}
+
+pub async fn finalize_with_cid(
+    pool: &MySqlPool,
+    context: &AccessContext,
+    cid: &str,
+    input: FinalizeModelCall,
+) -> Result<Value> {
     let mut tx = AppTx::begin(pool).await?;
     // 删除/取消后只结算原调用；收尾锁仍核对归属，不授予发送或业务写权限。
-    let _conversation = conversations::lock_for_cleanup_in_tx(&mut tx, context, &cid).await?;
-    let run = runtime::lock_run_in_tx(&mut tx, &input.run_id, &cid).await?;
+    let _conversation = conversations::lock_for_cleanup_in_tx(&mut tx, context, cid).await?;
+    let run = runtime::lock_run_in_tx(&mut tx, &input.run_id, cid).await?;
     if run.lease_epoch != epoch(&input.lease_epoch)? {
         return Err(Error::new("lease_lost"));
     }

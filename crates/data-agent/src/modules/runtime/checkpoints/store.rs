@@ -75,6 +75,165 @@ pub(in crate::modules::runtime) async fn save_checkpoint(
     Ok(())
 }
 
+// 复用 LockedRun 已加载的 authority_snapshot 并直接消耗 owned 检查点，省去整份 JSON 深拷贝和重查 agent_runs。
+pub(in crate::modules::runtime) async fn save_checkpoint_owned(
+    tx: &mut AppTx<'_>,
+    run: &LockedRun,
+    mut value: Value,
+) -> Result<()> {
+    tx.assert_snapshot(&run.transaction_id)?;
+    if let Some(authority) = &run.authority_snapshot {
+        value["authority_revision"] = json!(crate::types::fingerprint(authority));
+        value["authority_snapshot"] = authority.clone();
+    }
+    sqlx::query("INSERT INTO pi_checkpoints(recovery_chain_id,checkpoint) VALUES(?,?) ON DUPLICATE KEY UPDATE checkpoint=VALUES(checkpoint),version=version+1")
+        .bind(&run.recovery_chain_id)
+        .bind(sqlx::types::Json(value))
+        .execute(tx.connection())
+        .await?;
+    Ok(())
+}
+
+// 按已锁定的 LockedRun 同步落盘权威快照并更新内存副本，直接按 recovery_chain_id 更新检查点，省去 JOIN。
+pub(in crate::modules::runtime) async fn save_run_authority(
+    tx: &mut AppTx<'_>,
+    run: &mut LockedRun,
+    snapshot: Value,
+) -> Result<()> {
+    tx.assert_snapshot(&run.transaction_id)?;
+    sqlx::query("UPDATE agent_runs SET authority_snapshot=? WHERE id=?")
+        .bind(sqlx::types::Json(&snapshot))
+        .bind(&run.id)
+        .execute(tx.connection())
+        .await?;
+    sqlx::query("UPDATE pi_checkpoints SET checkpoint=JSON_SET(checkpoint,'$.authority_snapshot',CAST(? AS JSON),'$.authority_revision',?),version=version+1 WHERE recovery_chain_id=?")
+        .bind(sqlx::types::Json(&snapshot))
+        .bind(crate::types::fingerprint(&snapshot))
+        .bind(&run.recovery_chain_id)
+        .execute(tx.connection())
+        .await?;
+    run.authority_snapshot = Some(snapshot);
+    Ok(())
+}
+
+// 单条 INSERT 写入工具登记、任务绑定与答案交接，替代 INSERT + 两次 UPDATE。
+pub(in crate::modules::runtime) async fn insert_tool_full(
+    tx: &mut AppTx<'_>,
+    run: &LockedRun,
+    sdk_id: &str,
+    fp: &str,
+    name: &str,
+    task: Option<&(String, u64)>,
+    handoff: Option<&Value>,
+) -> Result<String> {
+    tx.assert_snapshot(&run.transaction_id)?;
+    let operation_id = id();
+    sqlx::query(
+        "INSERT INTO tool_calls(operation_id,conversation_id,recovery_chain_id,sdk_tool_call_id,origin_run_id,tool_contract_version,tool_name,arguments_fingerprint,state,created_at,task_id,task_condition_version,execution_started,answer_handoff) VALUES(?,?,?,?,?,?,?,?,'registered',UTC_TIMESTAMP(3),?,?,FALSE,?)",
+    )
+    .bind(&operation_id)
+    .bind(&run.conversation_id)
+    .bind(&run.recovery_chain_id)
+    .bind(sdk_id)
+    .bind(&run.id)
+    .bind(run.tool_contract_version)
+    .bind(name)
+    .bind(fp)
+    .bind(task.map(|(id, _)| id.as_str()))
+    .bind(task.map(|(_, version)| *version))
+    .bind(handoff.map(sqlx::types::Json))
+    .execute(tx.connection())
+    .await?;
+    Ok(operation_id)
+}
+
+// 单条条件 INSERT 顺序追加输出片段；非连续或重放时返回 false，由调用方回落完整幂等/缺口核验。
+pub(in crate::modules::runtime) async fn insert_chunk_next(
+    tx: &mut AppTx<'_>,
+    run: &LockedRun,
+    seq: u64,
+    body: &str,
+) -> Result<bool> {
+    tx.assert_snapshot(&run.transaction_id)?;
+    let result = sqlx::query(
+        "INSERT INTO output_chunks(attempt_id,chunk_seq,body) SELECT ?,?,? FROM (SELECT COALESCE(MAX(chunk_seq),0)+1 AS next_seq FROM output_chunks WHERE attempt_id=?) AS _seq WHERE next_seq=?",
+    )
+    .bind(&run.attempt_id)
+    .bind(seq)
+    .bind(body)
+    .bind(&run.attempt_id)
+    .bind(seq)
+    .execute(tx.connection())
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+pub async fn delivery_task_refs_in_tx(tx: &mut AppTx<'_>, run: &LockedRun) -> Result<Vec<Value>> {
+    // 仅提取去重的 (task_id, condition_version)，避免单轮多次 update_analysis_task 触发重复任务推进查询。
+    let rows = sqlx::query(
+        "SELECT DISTINCT JSON_UNQUOTE(JSON_EXTRACT(t.receipt,'$.data.task_id')) AS tid,\
+         JSON_UNQUOTE(JSON_EXTRACT(t.receipt,'$.data.condition_version')) AS cv \
+         FROM tool_calls t JOIN agent_runs r ON r.id=t.origin_run_id \
+         WHERE r.recovery_chain_id=? AND t.state='succeeded' \
+         AND t.tool_name='update_analysis_task' AND t.receipt IS NOT NULL",
+    )
+    .bind(&run.recovery_chain_id)
+    .fetch_all(tx.connection())
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let tid: Option<String> = row.get("tid");
+            let cv: Option<String> = row.get("cv");
+            tid.zip(cv)
+                .map(|(t, v)| json!({"task_id": t, "condition_version": v}))
+        })
+        .collect())
+}
+
+// 只读预检收集本 run 的来源权威（run.authority_snapshot + 已冻结 handoff + control_delivery），
+// 不加 FOR UPDATE 锁且不拉取无关大回执。
+pub(in crate::modules::runtime) async fn read_run_authority_sources(
+    tx: &mut AppTx<'_>,
+    run_id: &str,
+    cid: &str,
+) -> Result<Vec<Value>> {
+    let run_row = sqlx::query(
+        "SELECT recovery_chain_id,authority_snapshot FROM agent_runs WHERE id=? AND conversation_id=?",
+    )
+    .bind(run_id)
+    .bind(cid)
+    .fetch_optional(tx.connection())
+    .await?
+    .ok_or(Error::new("not_available"))?;
+    let chain: String = run_row.get("recovery_chain_id");
+    let authority = run_row
+        .get::<Option<sqlx::types::Json<Value>>, _>("authority_snapshot")
+        .map(|v| v.0)
+        .ok_or(Error::new("stale_context"))?;
+    let mut authorities = Vec::with_capacity(4);
+    authorities.push(authority);
+    let rows = sqlx::query(
+        "SELECT IF(answer_part_sequence IS NOT NULL,JSON_EXTRACT(answer_handoff,'$.authority'),NULL) AS handoff_authority, \
+         JSON_EXTRACT(receipt,'$.control_delivery.text_authority') AS control_authority \
+         FROM tool_calls WHERE conversation_id=? AND recovery_chain_id=? AND state='succeeded' \
+         AND (answer_part_sequence IS NOT NULL OR JSON_TYPE(JSON_EXTRACT(receipt,'$.control_delivery.text_authority'))='OBJECT')",
+    )
+    .bind(cid)
+    .bind(&chain)
+    .fetch_all(tx.connection())
+    .await?;
+    for row in rows {
+        if let Some(a) = row.get::<Option<sqlx::types::Json<Value>>, _>("handoff_authority") {
+            authorities.push(a.0);
+        }
+        if let Some(a) = row.get::<Option<sqlx::types::Json<Value>>, _>("control_authority") {
+            authorities.push(a.0);
+        }
+    }
+    Ok(authorities)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
