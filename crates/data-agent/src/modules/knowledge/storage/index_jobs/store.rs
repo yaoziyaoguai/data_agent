@@ -27,9 +27,9 @@ pub async fn claim_index_batch_in_tx(
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
-    // 批量按对象主键升序加锁并同次取回正文，保持“先对象后作业、主键有序、SKIP LOCKED”不变量。
+    // 批量按对象主键升序加锁并同次取回正文，FORCE INDEX(PRIMARY) 消除大 body filesort（防 HY001）并保持主键加锁序。
     let mut obj_sql = sqlx::QueryBuilder::<sqlx::MySql>::new(
-        "SELECT id,space_id,version,body FROM knowledge_objects WHERE space_id=",
+        "SELECT id,space_id,version,body FROM knowledge_objects FORCE INDEX(PRIMARY) WHERE space_id=",
     );
     obj_sql.push_bind(&ctx.space_id).push(" AND id IN (");
     let mut ids = obj_sql.separated(",");

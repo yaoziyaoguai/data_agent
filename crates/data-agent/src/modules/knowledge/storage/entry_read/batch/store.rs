@@ -106,16 +106,23 @@ pub async fn read_entries_batch_in_tx(
     );
     scope.push_constraints(&mut sql, "k.id", "k.kind", "k.body");
     push_table_access(&mut sql, ctx);
-    sql.push(" ORDER BY req.req_idx,j.ord");
 
-    let rows = sql.build().fetch_all(tx.connection()).await?;
+    // 避免大 JSON 正文在 MySQL 侧 filesort 触发 HY001 Out of sort memory，在 Rust 侧按 (req_idx, ord) 排序。
+    let raw_rows = sql.build().fetch_all(tx.connection()).await?;
+    let mut rows = Vec::with_capacity(raw_rows.len());
+    for row in raw_rows {
+        let req_idx = row.try_get::<u64, _>("req_idx")? as usize;
+        let ord = row.try_get::<i64, _>("ord")?;
+        rows.push((req_idx, ord, row));
+    }
+    rows.sort_by_key(|(req_idx, ord, _)| (*req_idx, *ord));
+
     let mut results: Vec<BatchEntryResult> = (0..requests.len())
         .map(|_| BatchEntryResult::Miss)
         .collect();
     let mut handled = vec![false; requests.len()];
 
-    for row in rows {
-        let req_idx = row.try_get::<u64, _>("req_idx")? as usize;
+    for (req_idx, _ord, row) in rows {
         if req_idx >= requests.len() {
             continue;
         }

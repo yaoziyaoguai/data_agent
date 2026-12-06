@@ -210,47 +210,18 @@ fn can_prefilter_json_body(terms: &[String]) -> bool {
     })
 }
 
-fn escape_icu_regex(term: &str) -> String {
-    let mut out = String::with_capacity(term.len() + 4);
-    for ch in term.chars() {
-        if matches!(
-            ch,
-            '\\' | '.' | '+' | '*' | '?' | '^' | '$' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
-        ) {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
-}
-
-fn escape_like_pattern(term: &str) -> String {
-    let mut out = String::with_capacity(term.len() + 4);
-    out.push('%');
-    for ch in term.chars() {
-        if matches!(ch, '!' | '%' | '_') {
-            out.push('!');
-        }
-        out.push(ch);
-    }
-    out.push('%');
-    out
-}
-
-fn prefilter_regex_pattern(terms: &[String]) -> String {
-    terms
-        .iter()
-        .take(24)
-        .map(|term| escape_icu_regex(term))
-        .collect::<Vec<_>>()
-        .join("|")
+// 区分大小写折叠字符（含 ASCII 与全角拉丁字母 Ａ..Ｚ / ａ..ｚ 等）：含折叠字符的词项
+// 必须走 utf8mb4_0900_ai_ci，避免 utf8mb4_bin 漏召回全角/ASCII 大写原文。
+fn has_case_folding(ch: char) -> bool {
+    ch.to_uppercase().ne(std::iter::once(ch)) || ch.to_lowercase().ne(std::iter::once(ch))
 }
 
 // 在 owner 内展开与 KNOWLEDGE_PROJECTION 相同的窗口；query 只参与评分。
 // consumed 是本来源排序结果中已消费的原始行数，不能用跨来源去重后的数量推进。
-// 外层 WHERE 仅扫描名称、类型、条目标签与有效正文（跳过冗长 source_facts/suggestion 序列化），
-// 对含 query_example 结构或非空 statements 的对象无条件放行，MySQL 在展开 JSON_TABLE 前先筛除未命中对象，
-// 保证与全量展开 100% 同结果，同时保留 WITH entry_rows / FORCE INDEX 查询形态与物化边界。
+// 启用预滤时通过 LATERAL 派生表为每个对象至多拼接一次精简文本（名称、类型、条目标签与有效正文，
+// 对 query_example、含非空 statements 或名称已命中的对象返回 NULL 无条件放行），
+// 再以外层纯 LOCATE（不调用 ICU REGEXP_LIKE，规避长文档 ERROR 3699）过滤后展开 JSON_TABLE，
+// 保证与全量展开 100% 同结果并保留 WITH entry_rows / FORCE INDEX 查询形态。
 #[allow(clippy::too_many_arguments)]
 pub async fn matching_content_in_tx(
     tx: &mut AppTx<'_>,
@@ -269,8 +240,13 @@ pub async fn matching_content_in_tx(
     }
     let query_terms: Vec<&String> = terms.iter().take(24).collect();
     let prefilter = can_prefilter_json_body(terms);
-    let mut sql = sqlx::QueryBuilder::<sqlx::MySql>::new(
-        "WITH entry_rows AS (SELECT k.id,k.version,k.name,k.kind, \
+    let mut sql = sqlx::QueryBuilder::<sqlx::MySql>::new(if prefilter {
+        "WITH entry_rows AS (SELECT /*+ NO_MERGE(h) NO_DERIVED_CONDITION_PUSHDOWN(h) */ "
+    } else {
+        "WITH entry_rows AS (SELECT "
+    });
+    sql.push(
+        "k.id,k.version,k.name,k.kind, \
          j.entry_id,j.path, \
          CASE WHEN k.kind='document' THEN j.sugg_stmts \
               WHEN JSON_TYPE(j.human_override)='OBJECT' THEN j.human_stmts \
@@ -281,8 +257,26 @@ pub async fn matching_content_in_tx(
          CASE WHEN JSON_TYPE(j.eff_q)='STRING' THEN JSON_UNQUOTE(j.eff_q) ELSE '' END AS question, \
          CASE WHEN JSON_TYPE(j.eff_params)='ARRAY' THEN j.eff_params ELSE JSON_ARRAY() END AS parameters, \
          JSON_UNQUOTE(j.eff_val) AS text \
-         FROM knowledge_objects AS k FORCE INDEX(PRIMARY), \
-         JSON_TABLE(k.body,'$.entries[*]' COLUMNS(\
+         FROM knowledge_objects AS k FORCE INDEX(PRIMARY)",
+    );
+    if prefilter {
+        sql.push(
+            ", LATERAL (SELECT IF(\
+               k.kind='query_example' \
+               OR JSON_CONTAINS(COALESCE(JSON_EXTRACT(k.body,'$.entries[*].effective_structure.kind'),JSON_ARRAY()),'\"query_example\"') \
+               OR JSON_EXTRACT(k.body,'$.entries[*].*.statements[0]') IS NOT NULL \
+               OR INSTR(LOWER(k.name),",
+        )
+        .push_bind(query.to_lowercase())
+        .push(
+            ")>0, NULL, CONCAT(k.name,' ',k.kind,' ',\
+               COALESCE(CAST(JSON_EXTRACT(k.body,'$.entries[*].label') AS CHAR CHARACTER SET utf8mb4),''),' ',\
+               COALESCE(CAST(JSON_EXTRACT(k.body,'$.entries[*].effective_value') AS CHAR CHARACTER SET utf8mb4),''))\
+             ) AS haystack) AS h",
+        );
+    }
+    sql.push(
+        ", JSON_TABLE(k.body,'$.entries[*]' COLUMNS(\
            entry_id JSON PATH '$.entry_id',\
            path JSON PATH '$.path',\
            label JSON PATH '$.label',\
@@ -309,38 +303,20 @@ pub async fn matching_content_in_tx(
         sql.push(")");
     }
     if prefilter {
-        let haystack = "CONCAT(k.name,' ',k.kind,' ',\
-            COALESCE(CAST(JSON_EXTRACT(k.body,'$.entries[*].label') AS CHAR CHARACTER SET utf8mb4),''),' ',\
-            COALESCE(CAST(JSON_EXTRACT(k.body,'$.entries[*].effective_value') AS CHAR CHARACTER SET utf8mb4),''))";
-        sql.push(
-            " AND (k.kind='query_example' \
-             OR JSON_CONTAINS(COALESCE(JSON_EXTRACT(k.body,'$.entries[*].effective_structure.kind'),JSON_ARRAY()),'\"query_example\"') \
-             OR JSON_EXTRACT(k.body,'$.entries[*].*.statements[0]') IS NOT NULL \
-             OR INSTR(LOWER(k.name),",
-        )
-        .push_bind(query.to_lowercase())
-        .push(")>0 OR ");
-        if query_terms.len() == 1 {
-            let term = query_terms[0];
-            if !term.chars().any(|c| c.is_ascii_alphabetic()) {
-                sql.push("LOCATE(")
-                    .push_bind(term.clone())
-                    .push(",")
-                    .push(haystack)
-                    .push(" COLLATE utf8mb4_bin)>0)");
+        sql.push(" AND (h.haystack IS NULL");
+        for term in &query_terms {
+            let collation = if term.chars().any(has_case_folding) {
+                "utf8mb4_0900_ai_ci"
             } else {
-                sql.push(haystack)
-                    .push(" LIKE ")
-                    .push_bind(escape_like_pattern(term))
-                    .push(" ESCAPE '!')");
-            }
-        } else {
-            sql.push("REGEXP_LIKE(")
-                .push(haystack)
-                .push(",")
-                .push_bind(prefilter_regex_pattern(terms))
-                .push(",'i'))");
+                "utf8mb4_bin"
+            };
+            sql.push(" OR LOCATE(")
+                .push_bind((*term).clone())
+                .push(",h.haystack COLLATE ")
+                .push(collation)
+                .push(")>0");
         }
+        sql.push(")");
     }
     scope.push_constraints(&mut sql, "k.id", "k.kind", "k.body");
     sql.push(
@@ -666,6 +642,104 @@ pub async fn candidate_meta_in_tx(
     Ok(values)
 }
 
-// 只读已选 location 的单个 entry 窗口，entry_id/path、长度和可用 hash 必须吻合。
-// 当前版本、启停和范围在头查询中核验；未命中或窗口失效返回 None。
-// legacy 全对象必要来源仍在库内计算，不因裁小正文收窄，保持原 requirements 语义。
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefilter_classifies_fullwidth_and_ascii_case_folding() {
+        assert!(has_case_folding('a'));
+        assert!(has_case_folding('Z'));
+        assert!(has_case_folding('ａ'));
+        assert!(has_case_folding('Ａ'));
+        assert!(!has_case_folding('唤'));
+        assert!(!has_case_folding('9'));
+        assert!(!has_case_folding('%'));
+        assert!(can_prefilter_json_body(&["ａ级".into(), "唤醒".into()]));
+        assert!(!can_prefilter_json_body(&["bad\"quote".into()]));
+    }
+
+    #[tokio::test]
+    async fn matching_content_handles_fullwidth_case_folding_and_long_24_term_docs() {
+        let Ok(url) = std::env::var("DATA_AGENT_DATABASE_URL") else {
+            return;
+        };
+        assert!(url.contains("/data_agent_test_") || url.contains("/data_agent_trial_"));
+        let pool = crate::persistence::connect(&url).await.unwrap();
+        let space = "prefilter-reg-knowledge";
+        let ctx = AccessContext {
+            user_id: "alice".into(),
+            space_id: space.into(),
+            request_id: "prefilter-reg".into(),
+            table_access: None,
+        };
+        let long_text = format!(
+            "{}销售目标命中词",
+            "销售金额销售毛利销售渠道销售订单销售门店销售统计销售口径说明".repeat(2000)
+        );
+        let fw_body = json!({"id":"reg-fw","kind":"document","name":"门店口径","version":"1","state":"enabled",
+            "entries":[{"entry_id":"e1","path":"body","label":"分级","effective_value":"测试Ａ级门店规则",
+                "source_facts":{"complete":true,"value":"测试Ａ级门店规则"},"suggestion":{},"human_override":null,"review_state":"confirmed"}],
+            "related_ids":[],"source_id":null,"source_version":"0","updated_by":"test"});
+        let big_body = json!({"id":"reg-big","kind":"document","name":"超长规则","version":"1","state":"enabled",
+            "entries":[{"entry_id":"e1","path":"body","label":"长文","effective_value":long_text,
+                "source_facts":{"complete":true,"value":""},"suggestion":{},"human_override":null,"review_state":"confirmed"}],
+            "related_ids":[],"source_id":null,"source_version":"0","updated_by":"test"});
+        let mut tx = AppTx::begin(&pool).await.unwrap();
+        sqlx::query("DELETE FROM knowledge_objects WHERE space_id=?")
+            .bind(space)
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        for (id, name, body) in [
+            ("reg-fw", "门店口径", fw_body),
+            ("reg-big", "超长规则", big_body),
+        ] {
+            sqlx::query(
+                "INSERT INTO knowledge_objects(id,space_id,kind,name,version,state,body,source_id,source_version,updated_by) \
+                 VALUES(?,?,'document',?,1,'enabled',?,NULL,0,'test')",
+            )
+            .bind(id)
+            .bind(space)
+            .bind(name)
+            .bind(sqlx::types::Json(body))
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        }
+        let scope = crate::search_scope::KnowledgeSearchScope::default();
+        // 回归1：全角大写 Ａ级门店 必须被单 term 小写 ａ级 召回。
+        let fw_terms = vec!["ａ级".to_string()];
+        let fw_hits = matching_content_in_tx(
+            &mut tx, &ctx, "Ａ级", &fw_terms, &fw_terms, &scope, None, 10, 0, true,
+        )
+        .await
+        .unwrap();
+        assert!(
+            fw_hits.iter().any(|item| item["id"] == "reg-fw"),
+            "全角大写对象应命中单 term 预滤: {fw_hits:?}"
+        );
+        // 回归2：60,000+ 字符文档配 24 个共享前缀词项不得触发 MySQL ERROR 3699 且正确命中。
+        let mut terms_24: Vec<String> = (0..23).map(|i| format!("销售无匹配{i}")).collect();
+        terms_24.push("销售目标命中词".to_string());
+        let big_hits = matching_content_in_tx(
+            &mut tx,
+            &ctx,
+            "销售目标命中词",
+            &terms_24,
+            &terms_24,
+            &scope,
+            None,
+            10,
+            0,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(
+            big_hits.iter().any(|item| item["id"] == "reg-big"),
+            "超长文档 24 词项检索应正常命中: {big_hits:?}"
+        );
+        drop(tx);
+    }
+}

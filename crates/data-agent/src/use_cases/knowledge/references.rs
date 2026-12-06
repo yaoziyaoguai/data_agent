@@ -116,10 +116,15 @@ impl SemanticTxCache {
         if selections.is_empty() {
             return Ok(());
         }
-        let verdict = walk_selected_required_batch_in_tx(tx, &ctx.space_id, &selections).await?;
-        if verdict.stale.is_empty() {
-            for (key, reference) in valid_items {
-                self.checked_refs.insert(key, Ok(vec![reference]));
+        // walk_selected_required_batch_in_tx 单批上限 200；按 200 分片预取，避免候选跨引超 200 张表触发 payload_limit。
+        for (selection_chunk, item_chunk) in selections.chunks(200).zip(valid_items.chunks(200)) {
+            let verdict =
+                walk_selected_required_batch_in_tx(tx, &ctx.space_id, selection_chunk).await?;
+            if verdict.stale.is_empty() {
+                for (key, reference) in item_chunk {
+                    self.checked_refs
+                        .insert(key.clone(), Ok(vec![reference.clone()]));
+                }
             }
         }
         Ok(())

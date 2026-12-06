@@ -51,46 +51,17 @@ fn can_prefilter_json_body(terms: &[String]) -> bool {
     })
 }
 
-fn escape_icu_regex(term: &str) -> String {
-    let mut out = String::with_capacity(term.len() + 4);
-    for ch in term.chars() {
-        if matches!(
-            ch,
-            '\\' | '.' | '+' | '*' | '?' | '^' | '$' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
-        ) {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
-}
-
-fn escape_like_pattern(term: &str) -> String {
-    let mut out = String::with_capacity(term.len() + 4);
-    out.push('%');
-    for ch in term.chars() {
-        if matches!(ch, '!' | '%' | '_') {
-            out.push('!');
-        }
-        out.push(ch);
-    }
-    out.push('%');
-    out
-}
-
-fn prefilter_regex_pattern(terms: &[String]) -> String {
-    terms
-        .iter()
-        .take(24)
-        .map(|term| escape_icu_regex(term))
-        .collect::<Vec<_>>()
-        .join("|")
+// 区分大小写折叠字符（含 ASCII 与全角拉丁字母 Ａ..Ｚ / ａ..ｚ 等）：含折叠字符的词项
+// 必须走 utf8mb4_0900_ai_ci，避免 utf8mb4_bin 漏召回全角/ASCII 大写原文。
+fn has_case_folding(ch: char) -> bool {
+    ch.to_uppercase().ne(std::iter::once(ch)) || ch.to_lowercase().ne(std::iter::once(ch))
 }
 
 // 仅从本 owner 的投影推导规范窗口，保留投影独有名称/别名；不跨读正式知识表。
 // consumed 是本来源相关性结果中的原始位置，quota 在合并去重之前限制响应行数。
-// matched_ids 仅扫描名称、类型、条目标签与有效正文（跳过冗长 source_facts/suggestion），
-// 对含 query_example 结构或非空 statements 的对象无条件放行；entry_rows 保持物化。
+// 启用预滤时通过 LATERAL 派生表为每个对象至多拼接一次精简文本（对 query_example、含非空
+// statements 或名称已命中的对象返回 NULL 无条件放行），再以外层纯 LOCATE（不调用 ICU
+// REGEXP_LIKE，规避长文档 ERROR 3699）过滤后展开 JSON_TABLE，并保留 WITH entry_rows / FORCE INDEX 形态。
 #[allow(clippy::too_many_arguments)]
 pub async fn content_candidates_scoped_in_tx(
     tx: &mut AppTx<'_>,
@@ -109,8 +80,13 @@ pub async fn content_candidates_scoped_in_tx(
     }
     let query_terms: Vec<&String> = terms.iter().take(24).collect();
     let prefilter = can_prefilter_json_body(terms);
-    let mut sql = sqlx::QueryBuilder::<sqlx::MySql>::new(
-        "WITH entry_rows AS (SELECT r.object_id AS id,r.version, \
+    let mut sql = sqlx::QueryBuilder::<sqlx::MySql>::new(if prefilter {
+        "WITH entry_rows AS (SELECT /*+ NO_MERGE(h) NO_DERIVED_CONDITION_PUSHDOWN(h) */ "
+    } else {
+        "WITH entry_rows AS (SELECT "
+    });
+    sql.push(
+        "r.object_id AS id,r.version, \
          CASE WHEN JSON_TYPE(JSON_EXTRACT(r.body,'$.name'))='STRING' \
               THEN JSON_UNQUOTE(JSON_EXTRACT(r.body,'$.name')) ELSE '' END AS name, \
          CASE WHEN JSON_TYPE(JSON_EXTRACT(r.body,'$.kind'))='STRING' \
@@ -125,8 +101,28 @@ pub async fn content_candidates_scoped_in_tx(
          CASE WHEN JSON_TYPE(j.eff_q)='STRING' THEN JSON_UNQUOTE(j.eff_q) ELSE '' END AS question, \
          CASE WHEN JSON_TYPE(j.eff_params)='ARRAY' THEN j.eff_params ELSE JSON_ARRAY() END AS parameters, \
          JSON_UNQUOTE(j.eff_val) AS text \
-         FROM retrieval_documents AS r FORCE INDEX(PRIMARY), \
-         JSON_TABLE(r.body,'$.entries[*]' COLUMNS(\
+         FROM retrieval_documents AS r FORCE INDEX(PRIMARY)",
+    );
+    if prefilter {
+        sql.push(
+            ", LATERAL (SELECT IF(\
+               JSON_UNQUOTE(JSON_EXTRACT(r.body,'$.kind'))='query_example' \
+               OR JSON_CONTAINS(COALESCE(JSON_EXTRACT(r.body,'$.entries[*].effective_structure.kind'),JSON_ARRAY()),'\"query_example\"') \
+               OR JSON_EXTRACT(r.body,'$.entries[*].*.statements[0]') IS NOT NULL \
+               OR INSTR(LOWER(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(r.body,'$.name')),'')),",
+        )
+        .push_bind(query.to_lowercase())
+        .push(
+            ")>0, NULL, CONCAT(\
+               COALESCE(JSON_UNQUOTE(JSON_EXTRACT(r.body,'$.name')),''),' ',\
+               COALESCE(JSON_UNQUOTE(JSON_EXTRACT(r.body,'$.kind')),''),' ',\
+               COALESCE(CAST(JSON_EXTRACT(r.body,'$.entries[*].label') AS CHAR CHARACTER SET utf8mb4),''),' ',\
+               COALESCE(CAST(JSON_EXTRACT(r.body,'$.entries[*].effective_value') AS CHAR CHARACTER SET utf8mb4),''))\
+             ) AS haystack) AS h",
+        );
+    }
+    sql.push(
+        ", JSON_TABLE(r.body,'$.entries[*]' COLUMNS(\
            entry_id JSON PATH '$.entry_id',\
            path JSON PATH '$.path',\
            label JSON PATH '$.label',\
@@ -153,40 +149,20 @@ pub async fn content_candidates_scoped_in_tx(
         sql.push(")");
     }
     if prefilter {
-        let haystack = "CONCAT(\
-            COALESCE(JSON_UNQUOTE(JSON_EXTRACT(r.body,'$.name')),''),' ',\
-            COALESCE(JSON_UNQUOTE(JSON_EXTRACT(r.body,'$.kind')),''),' ',\
-            COALESCE(CAST(JSON_EXTRACT(r.body,'$.entries[*].label') AS CHAR CHARACTER SET utf8mb4),''),' ',\
-            COALESCE(CAST(JSON_EXTRACT(r.body,'$.entries[*].effective_value') AS CHAR CHARACTER SET utf8mb4),''))";
-        sql.push(
-            " AND (JSON_UNQUOTE(JSON_EXTRACT(r.body,'$.kind'))='query_example' \
-             OR JSON_CONTAINS(COALESCE(JSON_EXTRACT(r.body,'$.entries[*].effective_structure.kind'),JSON_ARRAY()),'\"query_example\"') \
-             OR JSON_EXTRACT(r.body,'$.entries[*].*.statements[0]') IS NOT NULL \
-             OR INSTR(LOWER(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(r.body,'$.name')),'')),",
-        )
-        .push_bind(query.to_lowercase())
-        .push(")>0 OR ");
-        if query_terms.len() == 1 {
-            let term = query_terms[0];
-            if !term.chars().any(|c| c.is_ascii_alphabetic()) {
-                sql.push("LOCATE(")
-                    .push_bind(term.clone())
-                    .push(",")
-                    .push(haystack)
-                    .push(" COLLATE utf8mb4_bin)>0)");
+        sql.push(" AND (h.haystack IS NULL");
+        for term in &query_terms {
+            let collation = if term.chars().any(has_case_folding) {
+                "utf8mb4_0900_ai_ci"
             } else {
-                sql.push(haystack)
-                    .push(" LIKE ")
-                    .push_bind(escape_like_pattern(term))
-                    .push(" ESCAPE '!')");
-            }
-        } else {
-            sql.push("REGEXP_LIKE(")
-                .push(haystack)
-                .push(",")
-                .push_bind(prefilter_regex_pattern(terms))
-                .push(",'i'))");
+                "utf8mb4_bin"
+            };
+            sql.push(" OR LOCATE(")
+                .push_bind((*term).clone())
+                .push(",h.haystack COLLATE ")
+                .push(collation)
+                .push(")>0");
         }
+        sql.push(")");
     }
     scope.push_constraints(
         &mut sql,
@@ -337,4 +313,82 @@ pub async fn source_projection_states_in_tx(
         states.extend(chunk.iter().map(|source| current.contains(source)));
     }
     Ok(states)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn prefilter_classifies_fullwidth_and_ascii_case_folding() {
+        assert!(has_case_folding('ａ'));
+        assert!(has_case_folding('Ａ'));
+        assert!(has_case_folding('a'));
+        assert!(!has_case_folding('唤'));
+        assert!(can_prefilter_json_body(&["ａ级".into()]));
+    }
+
+    #[tokio::test]
+    async fn content_candidates_handles_fullwidth_case_folding_and_long_24_term_docs() {
+        let Ok(url) = std::env::var("DATA_AGENT_DATABASE_URL") else {
+            return;
+        };
+        assert!(url.contains("/data_agent_test_") || url.contains("/data_agent_trial_"));
+        let pool = crate::persistence::connect(&url).await.unwrap();
+        let space = "prefilter-reg-retrieval";
+        let long_text = format!(
+            "{}销售目标命中词",
+            "销售金额销售毛利销售渠道销售订单销售门店销售统计销售口径说明".repeat(2000)
+        );
+        let fw_body = json!({"id":"ret-fw","kind":"document","name":"门店口径","version":"1","state":"enabled",
+            "entries":[{"entry_id":"e1","path":"body","label":"分级","effective_value":"测试Ａ级门店规则",
+                "source_facts":{"complete":true,"value":"测试Ａ级门店规则"},"suggestion":{},"human_override":null,"review_state":"confirmed"}],
+            "related_ids":[],"source_id":null,"source_version":"0","updated_by":"test"});
+        let big_body = json!({"id":"ret-big","kind":"document","name":"超长规则","version":"1","state":"enabled",
+            "entries":[{"entry_id":"e1","path":"body","label":"长文","effective_value":long_text,
+                "source_facts":{"complete":true,"value":""},"suggestion":{},"human_override":null,"review_state":"confirmed"}],
+            "related_ids":[],"source_id":null,"source_version":"0","updated_by":"test"});
+        let mut tx = AppTx::begin(&pool).await.unwrap();
+        sqlx::query("DELETE FROM retrieval_documents WHERE space_id=?")
+            .bind(space)
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        index_batch_in_tx(&mut tx, space, &[&fw_body, &big_body])
+            .await
+            .unwrap();
+        let scope = crate::search_scope::KnowledgeSearchScope::default();
+        let fw_terms = vec!["ａ级".to_string()];
+        let fw_hits = content_candidates_scoped_in_tx(
+            &mut tx, space, "Ａ级", &fw_terms, &fw_terms, &scope, None, 10, 0, true,
+        )
+        .await
+        .unwrap();
+        assert!(
+            fw_hits.iter().any(|item| item["id"] == "ret-fw"),
+            "retrieval_documents 全角大写对象应命中单 term 预滤: {fw_hits:?}"
+        );
+        let mut terms_24: Vec<String> = (0..23).map(|i| format!("销售无匹配{i}")).collect();
+        terms_24.push("销售目标命中词".to_string());
+        let big_hits = content_candidates_scoped_in_tx(
+            &mut tx,
+            space,
+            "销售目标命中词",
+            &terms_24,
+            &terms_24,
+            &scope,
+            None,
+            10,
+            0,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(
+            big_hits.iter().any(|item| item["id"] == "ret-big"),
+            "retrieval_documents 超长文档 24 词项检索应正常命中: {big_hits:?}"
+        );
+        drop(tx);
+    }
 }
