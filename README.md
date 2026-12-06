@@ -10,7 +10,7 @@ Data Agent 是面向产品、算法、数据分析和数据开发的工作台。
 
 **当前版本为本地内测版（本体建模留到下一版本）。** 工作台运行 Pi SDK 1.4.0，内置合成座舱语音资料。你可以查看共享语义、让 Agent 起草 SQL，在对话中确认执行，刷新后继续查看结果和报告。平台查询使用可执行的合成数据，正式身份与真实数据平台仍待接入，同事试用保持暂停。[本地运行方式](#快速开始)
 
-真实 Flash/high 历史记录保留不变：核心 21 个用例历史成绩通过，100 题历史记录为 32 通过、2 部分通过、66 未跑，10 条轨迹为 2 部分通过、8 未跑；因 172 个已声明 I3 验收输入中仍缺 112 个（含 `.local/dogfood-runs/qa-usability-20261116/` 下的 `results.json` 与 `trajectory-results.json`），整体 Dogfood（`I3-SEMANTIC-DOGFOOD`）仍保持 `active` / 待验收，本轮仅做免费本地工程核验，不发起付费模型调用。[验证与边界](#验证与边界) · [当前记录](docs/CURRENT.md)
+真实 Flash/high 历史记录保留不变：核心 21 个用例历史成绩通过，100 题历史记录为 32 通过、2 部分通过、66 未跑，10 条轨迹为 2 部分通过、8 未跑；因 172 个已声明 I3 验收输入中仍缺 112 个（含 `.local/dogfood-runs/qa-usability-20261116/` 下的 `results.json` 与 `trajectory-results.json`），整体 Dogfood（`I3-SEMANTIC-DOGFOOD`）仍保持 `active` / 待验收。2026-12-06 已在本地合成座舱语音环境下完成两轮真实 DeepSeek API 端到端用户视角试用与性能/体验打磨（覆盖 J1–J8 全链路，合计耗资 `2.15` 元人民币，预算上限 `50` 元）。[验证与边界](#验证与边界) · [当前记录](docs/CURRENT.md)
 
 封面与四张概念说明图由 GPT Image 生成；五张功能截图于 2026-12-04 来自当前构建的隔离合成座舱语音环境（`合成座舱语音空间`），工具选择由脚本控制且真实模型请求为 0，不代表真实模型回答质量。[图片来源与生成提示词](docs/images/README.md)。
 
@@ -74,13 +74,13 @@ Data Agent 的语义维护角色与平台表权限分别校验：
 
 *1440 × 1060 宽屏下停靠在对话右侧的本人分析报告（单一 `← 返回对话` 入口）。同一份已保存结果用于文字与折线图，百分比由查询计算，并保留来源条件与解读范围。*
 
-输入框工具栏可选管理员启用的模型和对应思考强度；DeepSeek 部署首次导入 Flash / Pro。选择随对话保存，从下一条消息生效。生成中的回复与后台查询的结果解释继续使用原请求配置。
+输入框工具栏可选管理员启用的模型和对应思考强度；DeepSeek 部署通过 [infra/model-profile.example.json](infra/model-profile.example.json) 首次导入已核对的 1M 窗口配置（`1,000,000` 总上下文 / `900,000` 输入 / `65,536` 输出 / `8 MiB` 请求体 / `600s` 超时）给 `deepseek-flash` 与 `deepseek-v4-pro`，管理页亦为两款型号提供一键 1M 预填。选择随对话保存，从下一条消息生效。生成中的回复与后台查询的结果解释继续使用原请求配置。
 
 ### 超级管理员配置模型接入
 
 当前空间的超级管理员可以在“模型配置”中维护服务地址、API Key、协议和具体模型，再设置模型的思考档位、输入输出限制、价格、启停和默认项。普通用户只看到已启用的可选模型；管理权限由服务端校验。
 
-聊天模型通过 Pi SDK 的 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 三种原生协议接入。选择 OpenAI 时默认 Responses，可沿原页面添加 `gpt-6.1-sol/high` 等已核实配置，具体容量和费率见[接入说明](docs/development.md#通过管理页接入聊天模型)。密钥在后端加密保存，页面只显示是否已设置。每条消息保存当时的配置版本；后续修改影响新消息，停用会阻止后续发送，系统不会自动换用其他模型。预填、Mem0 和 embedding 继续使用部署配置。
+聊天模型通过 Pi SDK 的 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 三种原生协议接入，供应商连接尊重宿主 `HTTPS_PROXY` / `NO_PROXY` 环境配置，同时保持公网地址 SSRF 校验与禁重定向。选择 OpenAI 时默认 Responses，可沿原页面添加 `gpt-6.1-sol/high` 等已核实配置，具体容量和费率见[接入说明](docs/development.md#通过管理页接入聊天模型)。密钥在后端加密保存，页面只显示是否已设置。每条消息保存当时的配置版本；后续修改影响新消息，停用会阻止后续发送，系统不会自动换用其他模型。预填、Mem0 和 embedding 继续使用部署配置。
 
 正常新消息不设累计调用次数、默认累计费用或总时长硬上限；连续临时失败 3 次停止，保留用户取消、单请求超时和端点容量检查。恢复、摘要和后台结果解释沿用原消息的请求范围；旧有限账本和显式试用费用帽保持。三种协议已有本地合成端点检查。Pi 1.4.0 下已对当前任务工具补齐 Anthropic 根 `allOf` 的字段与无条件必需项投影；非 strict 协议仍不表达根条件组合约束，完整参数校验继续由 Node/Rust 执行，不能视为三种协议能力等效。真实供应商兼容性与回答质量分别验证，当前证据与本地服务版本见[CURRENT](docs/CURRENT.md)。配置步骤和主密钥保管见[开发说明](docs/development.md)，配置版本的流转见[模型配置时序图](docs/architecture/module-diagrams/V06.svg)。
 
@@ -238,7 +238,16 @@ PI_OFFLINE=1 python3 scripts/development.py --check \
 | 运行方式 | 入口与说明 |
 | --- | --- |
 | 正式工作台，本地模拟 | `make dev` 或上述显式 `--model mock --retrieval lexical --memory builtin --prefill disabled`；运行 React、Rust、Pi 与可执行合成平台 |
+| 仅接入真实 DeepSeek（无需百炼/Mem0） | 将 [infra/model-profile.example.json](infra/model-profile.example.json) 复制到 `.local/model/configuration.json`，在 `.env`（`chmod 600 .env`）配置 `DEEPSEEK_API_KEY` 后按下方命令启动；默认启用 1M 窗口、词法检索与内置记忆 |
 | 真实 Flash + Mem0 | 先 `make setup-memory`，再按[模型配置](docs/development.md#6-真实模型小样与取消)和[记忆配置](docs/development.md#7-mem0个人记忆)启动；需要模型及 embedding 凭据、生成模型 profile 和共享向量维护 profile |
+
+```sh
+# 仅使用 DeepSeek API Key 快速试用真实模型（词法检索 + 内置记忆，关闭模型预填）
+cp infra/model-profile.example.json .local/model/configuration.json
+PI_OFFLINE=1 python3 scripts/development.py \
+  --model deepseek --model-profile .local/model/configuration.json \
+  --retrieval lexical --memory builtin --prefill disabled
+```
 
 交互预览以正式工作台的本地模拟模式为准。[早期原型](prototype/index.html) 保留为设计归档。
 
@@ -260,11 +269,12 @@ PI_OFFLINE=1 python3 scripts/development.py --check \
 
 ### 当前版本验证
 
-本轮本体引入前收尾仅做免费本地工程核验（真实模型调用为 `0`，同事试用保持暂停，本体建模留到下一版本）：
+当前版本综合 2026-12-06 真实 DeepSeek 全链路试用与 2026-12-03 至 12-04 本体前收尾核验（本体建模留到下一版本，同事试用保持暂停）：
+- **真实 DeepSeek 全链路试用与性能/体验打磨（2026-12-06，耗资 2.15 元）**：在本地合成座舱语音 SQLite 平台、隔离 MySQL、`lexical` 检索、`builtin` 记忆与真实 Chromium 上完成两轮端到端试用（J1–J8），验证 1M 窗口启动预置（多轮连续取数、版本拆解、双图表报告与个人 Skill 确认保存全程 `compactions: 0`）、Bridge 懒编译冷启动（`~2.0–10.0s`）、词法检索去相关子查询与 Rust O(N) 滑窗评分（`GET /knowledge?q=` `382–436ms`）、字段语义在途请求合并（`syn_voice_turn` 由 50+ 次/1,004ms 降至 2 次/59ms）、历史引用批量核验、自动滚底（`distanceFromBottom: 0`）、停靠右栏折线图零裁切、`390px` 移动端零溢出及 227ms 生成中取消续答；该实测仍基于合成平台与内置记忆，不替代真实数仓与外部向量/记忆验证。
 - **正式启动器冷启动与角色核验**：使用未修改的 `scripts/development.py --model mock --retrieval lexical --memory builtin --prefill disabled`，在三个独立全新空库上均通过 75 秒 API 就绪门限（API 就绪 `22.51–23.84s`，均完成 81 个迁移与 547 个知识对象初始化），并在同实例通过未登录 `401`、`alice` 超级维护者、`bob` 普通成员与 Vite 代理/页面 22/22 项断言。
 - **知识维护接口、关系取证版本与撤权回执**：确认维护 HTTP 列表/详情/整篇文档/写回执及幂等重放均省略内部字段 `semantic_relations`；确认语义关系 JSON `subject.version` 与 SQL `knowledge_relations.subject_version` 同源保存取证时的冻结版本，人工编辑不改写旧取证版本；在文档停用与平台撤表双分支完成 L1（旧回执重放与账本幂等）、L2（真实 Chromium 16 张截图核验报告、查询卡、完整表格、已提交回答与方法草稿预览撤下/恢复）与 L3（本地 `127.0.0.1` 协议替身连续三轮续聊，7 类受保护来源/派生标记在 Turn 2 检查点重置与 Turn 3 稳态续聊的六个消息桶全部 `0` 命中，可读对照、独立用户提问及契约允许的任务/私有草稿正常保留）。
-- **静态、架构与契约门禁**：离线构建、Rust `fmt`/`clippy -D warnings`、TypeScript 类型检查、架构边界检查以及 707 个 Rust/TypeScript 双侧契约样例全部通过。
-- **尚未收齐的 I3 缺口**：172 个已声明 I3 验收输入中仍缺 112 个（含 `.local/dogfood-runs/qa-usability-20261116/results.json` 与 `trajectory-results.json`）；真实模型历史成绩保持历史记录不变（核心 21/21；100 题：32 通过、2 部分通过、66 未跑；10 条轨迹：2 部分通过、8 未跑），不补算或改写原分母，完整 `I3-SEMANTIC-DOGFOOD` 仍为 `active`（完整审查 `pending`）。[当前验收记录](docs/CURRENT.md#本体引入前的版本收尾与免费核验闭环2026-12-03-至-12-04)
+- **静态、架构与契约门禁**：离线构建、Rust `fmt`/`clippy -D warnings`、TypeScript 类型检查、架构边界检查以及 709 个 Rust/TypeScript 双侧契约样例全部通过。
+- **尚未收齐的 I3 缺口**：172 个已声明 I3 验收输入中仍缺 112 个（含 `.local/dogfood-runs/qa-usability-20261116/results.json` 与 `trajectory-results.json`）；真实模型历史成绩保持历史记录不变（核心 21/21；100 题：32 通过、2 部分通过、66 未跑；10 条轨迹：2 部分通过、8 未跑），不补算或改写原分母，完整 `I3-SEMANTIC-DOGFOOD` 仍为 `active`（完整审查 `pending`）。[当前验收记录](docs/CURRENT.md)
 
 ### 已有证据
 
