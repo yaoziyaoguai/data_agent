@@ -346,7 +346,7 @@ python3 scripts/development.py --model deepseek --model-profile .local/model-wor
 
 启动器保留现有代理设置，并在子进程的NO_PROXY/no_proxy/no_grpc_proxy中追加回环地址，保证Mem0的本机Milvus gRPC连接不经代理。
 
-本机已有工作台时，启动验收会选用独立端口和`.local/checks`运行目录。也可以显式传`--port-offset 18000 --runtime-dir .local/checks/my-startup`，保留现有工作台、身份及平台账本。API完成目录初始化后才监听；启动器仅API阶段采用75秒健康等待，平台、Bridge、Mem0和Web仍为25秒，超时继续报失败并关闭本次进程。这是启动等待，不改变查询、租约或模型费用上限；冷库和任意宿主负载未获统一时限保证。
+本机已有工作台时，启动验收会选用独立端口和`.local/checks`运行目录。也可以显式传`--port-offset 18000 --runtime-dir .local/checks/my-startup`，保留现有工作台、身份及平台账本。启动器第一阶段并行拉起平台（及可选 Mem0）、Pi Bridge 与 Web，确认就绪后再拉起 API 与 Worker；Bridge 监听前同步完成环境与上游白名单校验，首个 `/health` 返回后在后台分段预热契约与 Pi SDK（预热失败立即置不健康并退出，业务交付等待预热就绪）。API完成目录初始化后才监听；启动器仅API阶段采用75秒健康等待，平台、Bridge、Mem0和Web仍为25秒，超时继续报失败并关闭本次进程。这是启动等待，不改变查询、租约或模型费用上限；冷库和任意宿主负载未获统一时限保证。
 
 未建立空间模型配置时，持久试验配置的 `profile.model_id` 和 `thinking_level` 提供首次导入的默认值，通常为Flash/off；`.env`只提供本地凭据和端点。数据工作台可按对话选择Flash（off/low/high/max）或Pro（off/high/max），页面分别显示关闭、轻度、深度、最高。当前 Pi 1.4.0 支持这些原生档位，见[官方思考模式](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/)。Flash 配对 `2026-10-04-peak-usd`，Pro 配对 `2026-10-05-pro-peak-usd`；服务端按所选模型固定价格，按原trial与每请求额度计账，切换不增加或重置额度。价格依据[官方价格页](https://api-docs.deepseek.com/quick_start/pricing)，以高峰未命中价保守计账。I0 task配置仍仅支持原Flash/off限制。
 
